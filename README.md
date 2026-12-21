@@ -49,6 +49,20 @@ Decisões que importam:
   do EU VOU. Ações importantes vão para a tabela de auditoria.
 - **Senhas** com PBKDF2-HMAC-SHA256 (200 mil iterações, sal aleatório);
   sessão por cookie HttpOnly de 30 dias; CSRF em todo POST autenticado.
+- **CPF obrigatório no cadastro** (freelancer e responsável da empresa,
+  decisão de João em 2026-12-21): máscara de digitação, normalização no
+  servidor, validação matemática dos dois dígitos verificadores e um CPF
+  por conta (índice único; duplicado recebe "Este CPF já está cadastrado",
+  sem revelar de quem é). Guardado só com dígitos; exibido sempre
+  mascarado (`123.***.***-45`, só no perfil do próprio usuário e no admin),
+  nunca completo para terceiros, logs ou auditoria. Finalidade declarada
+  no consentimento: identificação e prevenção de contas duplicadas/fraude.
+  A validação prova que o número é bem formado — **não** prova que o CPF
+  existe na Receita nem que pertence a quem cadastrou; essa conferência
+  oficial é paga (Serpro, exige e-CNPJ) e ficou fora do escopo gratuito,
+  para virar selo "CPF verificado" quando a plataforma faturar. Banco
+  antigo sem a coluna ganha `cpf` por migração idempotente na subida;
+  contas anteriores sem CPF seguem logando.
 
 ## Rodar local
 
@@ -85,7 +99,8 @@ python3 -m unittest discover -s tests -v
 
 ## Escopo
 
-Etapa 1 (esta entrega): cadastro/login por telefone, publicação de diária,
+Etapa 1 (esta entrega): cadastro (telefone + CPF obrigatório validado) e
+login por telefone, publicação de diária,
 prioritários, liberação em duas fases, EU VOU, confirmação manual,
 desistência, notificações internas, admin mínimo (bloqueio e categorias).
 
