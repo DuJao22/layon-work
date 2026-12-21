@@ -37,6 +37,8 @@ tests/
   test_admin_dashboard.py dashboard do admin: KPIs, presença, funil, série
   test_presenca_intro.py  intro cinematográfica, presença, pagamento, faltas
   test_intro_logo.py      intro de marca com a logo, hero intacto, leve
+  test_prazo_pagamento.py prazo obrigatório, card/filtro, contagem, avisos
+  test_historico.py       histórico por dia, completo, isolamento, admin
 tools/
   gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
@@ -200,6 +202,43 @@ Decisões que importam:
   prazo), presença confirmada, pagamento marcado, recebimento
   confirmado e lembrete de lista pendente para a empresa (uma vez por
   dia/diária, sem cron).
+- **Prazo de pagamento** (pedido de João em 2026-12-21): ao publicar, a
+  empresa **especifica em quanto tempo o pagamento é efetuado** — campo
+  obrigatório com opções prontas (no mesmo dia, 1, 3, 7, 15 ou 30 dias)
+  ou dias personalizados (0–90), contados da data da diária
+  (`diarias.prazo_pagamento_dias`; diária antiga migra para mesmo dia,
+  idempotente). Com confirmados, o prazo **não pode aumentar** na edição
+  (diminuir pode, com auditoria e aviso a interessados/confirmados). O
+  freelancer vê **"💸 Pagamento: no mesmo dia / em até X dias"** no card
+  de Encontrar diárias e pode filtrar por prazo máximo. Em Minhas
+  diárias, cada confirmada mostra o **status do tempo até receber**:
+  aguardando a diária → aguardando lista de presença → **a receber em X
+  dias (data)** → **vence hoje** → **atrasado há X dias** (destaque) →
+  pago pela empresa (data) → recebido confirmado, com resumo no topo
+  (a receber, vencendo hoje, atrasado, recebido). A empresa enxerga
+  vencendo/atrasados no painel e no financeiro (pendentes por
+  freelancer, ordenados por vencimento) e é lembrada ao abrir o painel;
+  freelancer e empresa recebem aviso interno + push quando vence/atrasa
+  (sem cron: avaliado ao abrir o painel, 1 aviso por dia/estado, HEAD
+  sem efeito). Dashboard do admin: pagamentos atrasados (qtd/valor),
+  vencendo hoje e prazo médio praticado, nas mesmas consultas agregadas.
+- **Histórico para todos** (pedido de João em 2026-12-21): a **empresa**
+  tem `/empresa/historico` agrupado **por dia** — quem trabalhou
+  (presentes na lista fechada) e quem faltou, com foto, função, valor,
+  prazo/status do pagamento e avaliação dada/recebida — mais diárias
+  publicadas, totais (diárias, mão de obra, presenças, faltas, pago, a
+  pagar) e filtro por período/busca por nome. Clicar num freelancer abre
+  a ficha dele **só no contexto das diárias daquela empresa**
+  (`/empresa/historico/freelancer/<id>`: diárias, presenças, faltas,
+  total pago/a pagar, avaliações) — nada do histórico dele em outras
+  empresas. O **freelancer** tem `/historico` completo: interesses e
+  confirmações passadas, empresa com logo, data, função, valor,
+  presença/falta, pagamento e prazo, avaliações, faltas e bloqueios,
+  totais (diárias feitas, recebido, a receber, comparecimento) e filtro
+  por período/busca por empresa. O **admin** consulta o histórico de
+  qualquer usuário em `/admin/usuarios/<id>/historico` (link na lista de
+  usuários da dashboard). Consultas agregadas com limite de 200 itens,
+  privacidade por dono/contexto, HEAD sem efeito.
 - **Carregamento rápido**: estáticos minificados e pré-comprimidos em
   memória na subida, URL versionada por hash com cache imutável de 1 ano +
   ETag/304, gzip de HTML/CSS/JS/JSON, keep-alive, preload do CSS, JS com
@@ -268,7 +307,10 @@ cadastro (telefone + CPF obrigatório validado, logo/foto opcionais) e
 login por telefone, publicação de diária, prioritários, liberação em
 duas fases, EU VOU, confirmação manual, desistência, **lista de
 presença com contabilidade do pagamento e bloqueio progressivo por
-faltas**, notificações internas com sino, **avaliações dos dois lados**,
+faltas**, **prazo de pagamento definido pela empresa com contagem até
+receber e alerta de atraso**, **histórico para todos** (empresa por dia,
+freelancer completo, admin por usuário), notificações internas com sino,
+**avaliações dos dois lados**,
 **PWA instalável**, **Web Push**, carregamento otimizado e **dashboard
 dinâmica do admin geral** (KPIs reais, online agora, funil, gráfico,
 presenças/ausências/comparecimento/bloqueados/a pagar/pago, rankings,
