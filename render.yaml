@@ -20,3 +20,12 @@ services:
         sync: false
       - key: TURSO_TOKEN
         sync: false
+      # Web Push (PWA): NÃO precisa preencher — o sistema gera o par de
+      # chaves VAPID sozinho e guarda no banco. Estas variáveis são
+      # opcionais, só para quem quiser chave própria (têm prioridade).
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false

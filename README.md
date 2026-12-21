@@ -24,12 +24,18 @@ app/
     web.py                rotas HTTP, sessão, CSRF, proteção por perfil
     templates.py          HTML da interface base (fácil de substituir)
     static/style.css      identidade índigo + âmbar, mobile-first
-    static/app.js         bottom nav, KPI animado, progresso do formulário
+    static/app.js         bottom nav, KPI, PWA (instalar/sino/push), imagem
+    push.py               Web Push VAPID ES256 em Python puro (sem payload)
+    pwa.py                manifest, ícones desenhados por código, service worker
 tests/
   test_rules.py           regras críticas (fases, lotação, isolamento…)
   test_http_e2e.py        fluxo completo via HTTP real
   test_db_seguranca.py    config do Turso nunca vaza segredo em erro/log
   test_midia.py           logo da empresa e foto do freelancer
+  test_evolucao.py        performance, PWA, avaliações, push e sino
+  test_vapid_auto.py      VAPID gerado/persistido sozinho, sem configurar
+tools/
+  gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
 ```
 
@@ -83,6 +89,48 @@ Decisões que importam:
   a própria imagem (rota usa o id da sessão + CSRF); auditoria registra só
   o evento, nunca a imagem.
 
+- **Avaliações dos dois lados, salvas no banco** (pedido de João em
+  2026-12-21): depois do **término** da diária (antes vira retaliação), a
+  empresa avalia cada freelancer confirmado e o freelancer avalia a
+  empresa — 1 a 5 estrelas + comentário opcional, uma por diária por lado,
+  editável por quem avaliou (criação/edição registradas), ninguém apaga a
+  do outro. Média e quantidade aparecem para a empresa na lista de
+  interessados (ela vê a reputação antes de confirmar), nos cards de
+  diária para o freelancer e nos perfis, com comentários recentes.
+  Moderação mínima: o admin oculta avaliação abusiva no painel — some das
+  médias e listagens, mas fica registrada no banco. Só quem foi confirmado
+  avalia; auditoria registra o evento sem o comentário.
+- **Instalar no telefone (PWA)**: manifest completo, ícones 192/512 +
+  maskable desenhados por código (nenhum binário no repo), botão
+  "Instalar app" (`beforeinstallprompt`) e instrução para iPhone
+  (Compartilhar → Adicionar à Tela de Início), meta tags Apple. Service
+  worker cacheia só o shell público e estáticos versionados; página
+  logada/dado pessoal **nunca** entra em cache (navegação é network-first
+  e offline mostra tela amigável) — um usuário não vê dado de outro no
+  mesmo aparelho.
+- **Notificação de novo freelancer**: aviso interno imediato a cada EU VOU
+  (já existia) + sino 🔔 com contador de não lidas atualizado por polling
+  leve de 30s sem recarregar a página. **Web Push** no telefone: assinatura
+  salva no banco por usuário/dispositivo (`push_assinaturas`), envio sem
+  payload (o service worker busca o aviso na API autenticada — nenhum dado
+  pessoal trafega pelo push service), VAPID ES256 implementado em Python
+  puro para manter **zero dependências**. As chaves VAPID são geradas
+  pelo próprio sistema e persistidas no banco (nada para o admin
+  configurar; variáveis de ambiente são opcionais e têm prioridade).
+  Dispara em novo interesse
+  (empresa), confirmação/não confirmação e avaliação recebida. Botão de
+  ativar com estados (ativado/negado/não suportado; iPhone exige o app
+  instalado). Endpoint/chaves nunca vão para log ou auditoria; assinatura
+  morta (404/410) é apagada do banco.
+- **Carregamento rápido**: estáticos minificados e pré-comprimidos em
+  memória na subida, URL versionada por hash com cache imutável de 1 ano +
+  ETag/304, gzip de HTML/CSS/JS/JSON, keep-alive, preload do CSS, JS com
+  `defer`, listagens em **1 consulta** (antes: 31 consultas para 10 diárias
+  disponíveis; painel da empresa 11 → 1; sessão 2 → 1), índices novos e
+  cache de categorias. Medido local: landing 1.182 B com gzip, CSS
+  8.806 → 2.582 B, JS 9.620 → 3.177 B no fio (e depois da primeira visita,
+  CSS/JS nem são baixados de novo).
+
 ## Rodar local
 
 ```bash
@@ -119,7 +167,16 @@ python3 -m unittest discover -s tests -v
    `https://<servico>.onrender.com/api/health` →
    `{"ok": true, "banco": "turso", "configurado": true}`.
    O schema e as categorias iniciais são criados sozinhos na primeira subida.
-6. Monitoramento (UptimeRobot): monitor HTTP(s) em
+6. **Web Push (automático, nada a configurar)**: o sistema gera o par de
+   chaves VAPID sozinho na primeira necessidade e guarda no banco
+   (`configuracao_sistema`), reutilizando o mesmo par para sempre — o
+   admin não gera nem cola chave nenhuma. Cada usuário só ativa em
+   Perfil/Empresa → "Notificações no telefone". As variáveis
+   `VAPID_PUBLIC_KEY`/`VAPID_PRIVATE_KEY`/`VAPID_SUBJECT` viraram
+   **opcionais**: só para quem quiser usar chave própria (ambiente tem
+   prioridade sobre o banco; `tools/gerar_vapid.py` gera um par). A
+   chave privada nunca aparece em log, health ou página.
+7. Monitoramento (UptimeRobot): monitor HTTP(s) em
    `https://<servico>.onrender.com/api/health`. O servidor responde
    `HEAD` como o `GET` correspondente (mesmo status e cabeçalhos, sem
    corpo e sem efeito colateral), então a checagem do monitor não marca
@@ -127,12 +184,14 @@ python3 -m unittest discover -s tests -v
 
 ## Escopo
 
-Etapa 1 (esta entrega): cadastro (telefone + CPF obrigatório validado,
-logo/foto opcionais) e login por telefone, publicação de diária,
+Etapa 1 + evoluções de 2026-12-21: cadastro (telefone + CPF obrigatório
+validado, logo/foto opcionais) e login por telefone, publicação de diária,
 prioritários, liberação em duas fases, EU VOU, confirmação manual,
-desistência, notificações internas, admin mínimo (bloqueio e categorias).
+desistência, notificações internas com sino, **avaliações dos dois lados**,
+**PWA instalável**, **Web Push**, carregamento otimizado e admin
+(bloqueio, categorias e moderação de avaliações).
 
 Fora por enquanto (etapas 2–3 do plano): confirmação automática,
 recorrências, agenda, lista de espera, presença/QR, financeiro,
-avaliações, push/WhatsApp, planos. Recuperação de senha no MVP é manual
-pelo admin (sem SMS pago).
+WhatsApp, planos. Recuperação de senha no MVP é manual pelo admin
+(sem SMS pago).
