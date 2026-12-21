@@ -200,8 +200,10 @@ def validar_imagem(dados):
     if not dados:
         raise Erro("escolha uma imagem para enviar")
     if len(dados) > IMAGEM_MAX_BYTES:
-        raise Erro("imagem muito grande — o limite é 512 KB. "
-                   "Escolha uma foto menor ou deixe o app reduzir para você")
+        raise Erro("imagem muito grande — o limite de envio é 512 KB e "
+                   "essa foto não foi reduzida antes de chegar. Escolha a "
+                   "foto de novo pelo app (ele reduz sozinho) ou envie uma "
+                   "imagem menor")
     if dados[:3] == b"\xff\xd8\xff" and dados[-2:] == b"\xff\xd9":
         return "image/jpeg"
     if (dados[:8] == b"\x89PNG\r\n\x1a\n" and len(dados) >= 24

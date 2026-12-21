@@ -165,7 +165,8 @@ def _seletor_imagem(rotulo, dica):
     reduz para ~512px e preenche o campo oculto em base64."""
     return f"""
   <label class="campo"><span>{esc(rotulo)}</span>
-    <input type="file" name="imagem" accept="image/jpeg,image/png,image/webp"
+    <input type="file" name="imagem"
+           accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
            data-imagem-input>
     <small>{esc(dica)}</small></label>
   <img class="imagem-preview" data-imagem-preview alt="Pré-visualização" hidden>
@@ -195,8 +196,8 @@ def form_imagem(acao_salvar, acao_remover, token, rotulo, usuario, tipo_midia):
         class="form" data-imagem-form>
     {csrf(token)}
     {_seletor_imagem("Trocar imagem" if tem else "Enviar imagem",
-                     "JPG, PNG ou WebP. A gente recorta quadrado e reduz "
-                     "antes de enviar (limite de 512 KB).")}
+                     "Foto do celular serve: a gente recorta quadrado e reduz "
+                     "antes de enviar — é só escolher e salvar.")}
     <div class="acoes-imagem">
       <button class="btn" type="submit">{'Trocar e salvar' if tem else 'Salvar imagem'}</button>
       {remover}
@@ -363,7 +364,7 @@ def form_cadastro(tipo, valores=None):
   {_seletor_imagem("Logo da empresa (opcional)" if tipo == "empresa"
                    else "Foto de perfil (opcional)",
                    "Pode deixar para depois — o cadastro não trava sem imagem. "
-                   "JPG, PNG ou WebP, reduzida antes de enviar.")}
+                   "Foto do celular serve — a gente reduz antes de enviar.")}
   {campo("Senha", "senha", "", tipo="password", obrigatorio=True,
          dica="Pelo menos 6 caracteres.")}
   <label class="check"><input type="checkbox" name="consentimento" value="1" required>

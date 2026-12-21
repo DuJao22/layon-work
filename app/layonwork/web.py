@@ -1266,7 +1266,11 @@ class _Redirecionar(Exception):
         self.destino = destino
 
 
-CORPO_MAX_BYTES = 3 * 1024 * 1024  # imagem já reduzida + campos do formulário
+# Foto de celular tem vários MB: o navegador reduz antes de enviar e o
+# original nem vai junto, mas o limite precisa acomodar o caminho sem JS
+# (arquivo original de até 12 MB) para o usuário receber o erro claro de
+# validação, e não um corte seco de conexão.
+CORPO_MAX_BYTES = 13 * 1024 * 1024
 
 
 def _parse_multipart(bruto, content_type):
@@ -1330,13 +1334,27 @@ def criar_handler(app):
             if metodo == "POST":
                 tamanho = int(self.headers.get("Content-Length") or 0)
                 if tamanho > CORPO_MAX_BYTES:
-                    self.rfile.read(min(tamanho, CORPO_MAX_BYTES))
+                    # Drena o corpo antes de responder: fechar com dados
+                    # não lidos no socket gera RST e o navegador nem vê
+                    # a mensagem (falha silenciosa para o usuário).
+                    restante = min(tamanho, 32 * 1024 * 1024)
+                    while restante > 0:
+                        bloco = self.rfile.read(min(restante, 65536))
+                        if not bloco:
+                            break
+                        restante -= len(bloco)
+                    self.close_connection = True
                     status, tipo = 413, "text/html; charset=utf-8"
-                    corpo = ("<h1>Arquivo muito grande</h1><p>Envie uma imagem "
-                             "menor — o limite é 512 KB.</p>").encode()
+                    corpo = ("<h1>Arquivo muito grande</h1>"
+                             "<p>Essa foto passou de 12 MB e não foi enviada. "
+                             "Escolha uma imagem menor — foto comum do celular "
+                             "o app reduz sozinho antes de enviar.</p>"
+                             '<p><a href="javascript:history.back()">'
+                             "Voltar e tentar de novo</a></p>").encode()
                     self.send_response(status)
                     self.send_header("Content-Type", tipo)
                     self.send_header("Content-Length", str(len(corpo)))
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(corpo)
                     return
