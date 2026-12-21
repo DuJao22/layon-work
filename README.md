@@ -90,7 +90,11 @@ Decisões que importam:
   ver recebe 404). Segurança: só JPEG/PNG/WebP validados pela **assinatura
   do arquivo** (magic bytes, não extensão nem Content-Type), SVG rejeitado,
   limite de 512 KB no servidor com erro claro, e o navegador recorta
-  quadrado e reduz para ~512 px via canvas antes de enviar. Só o dono troca
+  quadrado e reduz para ~512 px via canvas antes de enviar — **o arquivo
+  original do celular (vários MB, incl. HEIC convertido pelo navegador)
+  não vai junto no envio**; mandar os dois estourava o limite de corpo e
+  derrubava o upload (bug corrigido com teste de regressão de foto de
+  4–8 MB). Erro de upload sempre aparece em português na tela. Só o dono troca
   a própria imagem (rota usa o id da sessão + CSRF); auditoria registra só
   o evento, nunca a imagem.
 
