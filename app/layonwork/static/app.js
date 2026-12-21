@@ -64,32 +64,47 @@
     var erro = form.querySelector("[data-imagem-erro]");
     var oculto = form.querySelector("input[name=imagem_base64]");
     if (!input || !oculto) return;
+    var processando = false;
     function mostrarErro(msg) {
       if (erro) { erro.textContent = msg; erro.hidden = !msg; }
     }
+    // No envio, se o canvas já reduziu, o arquivo ORIGINAL não vai junto:
+    // foto de celular tem vários MB e estourava o limite do servidor,
+    // derrubando o upload inteiro mesmo com a versão reduzida pronta.
+    form.addEventListener("submit", function (e) {
+      if (processando) {
+        e.preventDefault();
+        mostrarErro("Preparando a imagem… espera um instante e toca em salvar de novo.");
+        return;
+      }
+      if (oculto.value) input.disabled = true;
+    });
     input.addEventListener("change", function () {
       mostrarErro("");
       oculto.value = "";
       if (preview) preview.hidden = true;
       var arquivo = input.files && input.files[0];
       if (!arquivo) return;
-      if (["image/jpeg", "image/png", "image/webp"].indexOf(arquivo.type) < 0) {
-        mostrarErro("Formato não aceito — envie JPG, PNG ou WebP.");
+      // HEIC/HEIF (iPhone) e tipo vazio entram: quem decodifica é o
+      // navegador e o canvas converte para WebP/JPEG antes de enviar.
+      var tipos = ["image/jpeg", "image/jpg", "image/png", "image/webp",
+                   "image/heic", "image/heif", ""];
+      if (tipos.indexOf((arquivo.type || "").toLowerCase()) < 0) {
+        mostrarErro("Formato não aceito — envie uma foto JPG, PNG ou WebP.");
         input.value = "";
         return;
       }
       if (arquivo.size > 12 * 1024 * 1024) {
-        mostrarErro("Imagem muito grande — escolha uma de até 12 MB.");
+        mostrarErro("Imagem muito grande — escolha uma foto de até 12 MB.");
         input.value = "";
         return;
       }
-      var url = URL.createObjectURL(arquivo);
-      var img = new Image();
-      img.onload = function () {
-        URL.revokeObjectURL(url);
-        var lado = Math.min(img.naturalWidth, img.naturalHeight);
-        var sx = (img.naturalWidth - lado) / 2;
-        var sy = (img.naturalHeight - lado) / 2;
+      processando = true;
+      function desenhar(fonte, largura, altura) {
+        processando = false;
+        var lado = Math.min(largura, altura);
+        var sx = (largura - lado) / 2;
+        var sy = (altura - lado) / 2;
         var tamanho = 512, qualidade = 0.85, dados = "";
         for (var tentativa = 0; tentativa < 6; tentativa++) {
           var canvas = document.createElement("canvas");
@@ -97,7 +112,7 @@
           var ctx = canvas.getContext("2d");
           ctx.fillStyle = "#ffffff";
           ctx.fillRect(0, 0, tamanho, tamanho);
-          ctx.drawImage(img, sx, sy, lado, lado, 0, 0, tamanho, tamanho);
+          ctx.drawImage(fonte, sx, sy, lado, lado, 0, 0, tamanho, tamanho);
           dados = canvas.toDataURL("image/webp", qualidade);
           if (dados.indexOf("data:image/webp") !== 0) {
             dados = canvas.toDataURL("image/jpeg", qualidade);
@@ -108,20 +123,46 @@
           if (qualidade < 0.4) { tamanho = Math.round(tamanho * 0.75); qualidade = 0.7; }
         }
         oculto.value = dados.split(",")[1] || "";
+        if (!oculto.value) {
+          mostrarErro("Não consegui preparar essa imagem — tente outra foto.");
+          input.value = "";
+          return;
+        }
         if (preview) { preview.src = dados; preview.hidden = false; }
-      };
-      img.onerror = function () {
-        URL.revokeObjectURL(url);
-        mostrarErro("Não consegui ler essa imagem — tente outra.");
+      }
+      function falhou() {
+        processando = false;
+        mostrarErro("Não consegui ler essa imagem neste aparelho. " +
+          "Tente uma foto JPG ou PNG — ou tire um print da imagem e envie o print.");
         input.value = "";
-      };
-      img.src = url;
+      }
+      // createImageBitmap respeita a orientação EXIF da foto do celular;
+      // sem ele, o <img> dos navegadores atuais também orienta sozinho.
+      if (window.createImageBitmap) {
+        createImageBitmap(arquivo, {imageOrientation: "from-image"})
+          .then(function (bitmap) { desenhar(bitmap, bitmap.width, bitmap.height); })
+          .catch(function () {
+            createImageBitmap(arquivo)
+              .then(function (bitmap) { desenhar(bitmap, bitmap.width, bitmap.height); })
+              .catch(falhou);
+          });
+      } else {
+        var url = URL.createObjectURL(arquivo);
+        var img = new Image();
+        img.onload = function () {
+          URL.revokeObjectURL(url);
+          desenhar(img, img.naturalWidth, img.naturalHeight);
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); falhou(); };
+        img.src = url;
+      }
     });
   });
 
   // EU VOU: evita clique duplo enquanto envia.
   document.querySelectorAll("form").forEach(function (form) {
-    form.addEventListener("submit", function () {
+    form.addEventListener("submit", function (e) {
+      if (e.defaultPrevented) return;
       var botao = form.querySelector("button[type=submit]");
       if (botao) { botao.disabled = true; botao.style.opacity = ".65"; }
     });
