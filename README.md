@@ -29,6 +29,7 @@ tests/
   test_rules.py           regras críticas (fases, lotação, isolamento…)
   test_http_e2e.py        fluxo completo via HTTP real
   test_db_seguranca.py    config do Turso nunca vaza segredo em erro/log
+  test_midia.py           logo da empresa e foto do freelancer
 render.yaml               serviço web no Render + variáveis de ambiente
 ```
 
@@ -63,6 +64,24 @@ Decisões que importam:
   para virar selo "CPF verificado" quando a plataforma faturar. Banco
   antigo sem a coluna ganha `cpf` por migração idempotente na subida;
   contas anteriores sem CPF seguem logando.
+
+- **Logo da empresa e foto do freelancer** (pedido de João em 2026-12-21):
+  enviar/trocar/remover em `/empresa/configuracoes` e `/perfil`, com opção
+  já no cadastro (opcional — nunca trava). A logo aparece nos cards de
+  diária, no painel e no cabeçalho; a foto aparece no perfil, no cabeçalho
+  e para a empresa na lista de interessados/confirmados da diária dela
+  (só de quem clicou EU VOU — mesma regra de privacidade do telefone).
+  Sem imagem, avatar com as iniciais nas cores da identidade. Como o disco
+  do Render free é efêmero, a imagem mora **no banco** (tabela
+  `imagens_perfil`, BLOB + MIME, migração idempotente) e é servida por
+  `/midia/logo/<id>` (pública, cache) e `/midia/foto/<id>` (privada: dono,
+  admin ou empresa da diária em que ele demonstrou interesse; quem não pode
+  ver recebe 404). Segurança: só JPEG/PNG/WebP validados pela **assinatura
+  do arquivo** (magic bytes, não extensão nem Content-Type), SVG rejeitado,
+  limite de 512 KB no servidor com erro claro, e o navegador recorta
+  quadrado e reduz para ~512 px via canvas antes de enviar. Só o dono troca
+  a própria imagem (rota usa o id da sessão + CSRF); auditoria registra só
+  o evento, nunca a imagem.
 
 ## Rodar local
 
@@ -103,8 +122,8 @@ python3 -m unittest discover -s tests -v
 
 ## Escopo
 
-Etapa 1 (esta entrega): cadastro (telefone + CPF obrigatório validado) e
-login por telefone, publicação de diária,
+Etapa 1 (esta entrega): cadastro (telefone + CPF obrigatório validado,
+logo/foto opcionais) e login por telefone, publicação de diária,
 prioritários, liberação em duas fases, EU VOU, confirmação manual,
 desistência, notificações internas, admin mínimo (bloqueio e categorias).
 
