@@ -260,3 +260,152 @@
     });
   });
 })();
+
+// Dashboard do admin: count-up, gráfico de área, abas de gestão e
+// polling leve (30s) dos KPIs — sem recarregar a página.
+(function () {
+  var dash = document.querySelector("[data-dashboard]");
+  if (!dash) return;
+  var periodo = dash.getAttribute("data-periodo") || "30";
+
+  function formatar(valor, formato) {
+    if (valor === null || valor === undefined || valor === "") return "—";
+    var n = Number(valor);
+    if (formato === "moeda") {
+      return "R$ " + (n / 100).toLocaleString("pt-BR",
+        {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    }
+    if (formato === "percentual") {
+      return n.toFixed(1).replace(".", ",") + "%";
+    }
+    if (formato === "nota") return n.toFixed(2).replace(".", ",") + " ★";
+    return Math.round(n).toLocaleString("pt-BR");
+  }
+
+  // Count-up dos KPI cards (padrão stats cards), respeitando o formato.
+  dash.querySelectorAll("[data-kpi]").forEach(function (el) {
+    var alvo = parseFloat(el.getAttribute("data-valor"));
+    var formato = el.getAttribute("data-formato");
+    if (isNaN(alvo) || alvo === 0) return;
+    var inicio = null;
+    function passo(t) {
+      if (!inicio) inicio = t;
+      var p = Math.min(1, (t - inicio) / 700);
+      var suave = 1 - Math.pow(1 - p, 3);
+      el.textContent = formatar(alvo * suave, formato);
+      if (p < 1) requestAnimationFrame(passo);
+      else el.textContent = formatar(alvo, formato);
+    }
+    requestAnimationFrame(passo);
+  });
+
+  // Gráfico de área: redesenha a partir da série (métrica selecionada).
+  var serie = [];
+  try {
+    serie = JSON.parse(document.getElementById("dash-dados").textContent).serie;
+  } catch (e) { serie = []; }
+  var metricaAtual = "cadastros";
+  function desenharGrafico() {
+    var svg = dash.querySelector("[data-dash-grafico]");
+    if (!svg || !serie.length) return;
+    var valores = serie.map(function (d) {
+      return metricaAtual === "cadastros"
+        ? d.empresas + d.freelancers : (d[metricaAtual] || 0);
+    });
+    var maximo = Math.max.apply(null, valores.concat([0]));
+    var teto = maximo > 0 ? maximo : 1;
+    var largura = 640, altura = 220, margem = 14;
+    var passoX = (largura - 2 * margem) / Math.max(1, valores.length - 1);
+    var pontos = valores.map(function (v, i) {
+      return [+(margem + i * passoX).toFixed(1),
+              +(altura - margem - (v / teto) * (altura - 2 * margem)).toFixed(1)];
+    });
+    var linha = "M" + pontos.map(function (p) { return p.join(","); }).join(" L");
+    svg.querySelector("[data-dash-linha]").setAttribute("d", linha);
+    svg.querySelector("[data-dash-area]").setAttribute("d",
+      linha + " L" + pontos[pontos.length - 1][0] + ",206 L" +
+      pontos[0][0] + ",206 Z");
+    svg.querySelector("[data-dash-pontos]").innerHTML = pontos.map(
+      function (p) {
+        return '<circle cx="' + p[0] + '" cy="' + p[1] +
+               '" r="3" class="dash-ponto"/>';
+      }).join("");
+    var rotuloMax = svg.querySelector("[data-dash-max]");
+    if (rotuloMax) rotuloMax.textContent = "máx. " + maximo + "/dia";
+  }
+  dash.querySelectorAll("[data-dash-metrica]").forEach(function (botao) {
+    botao.addEventListener("click", function () {
+      dash.querySelectorAll("[data-dash-metrica]").forEach(function (b) {
+        b.classList.toggle("ativo", b === botao);
+      });
+      metricaAtual = botao.getAttribute("data-dash-metrica");
+      desenharGrafico();
+    });
+  });
+
+  // Abas de gestão (usuários/diárias/avaliações/categorias).
+  document.querySelectorAll("[data-dash-aba]").forEach(function (botao) {
+    botao.addEventListener("click", function () {
+      document.querySelectorAll("[data-dash-aba]").forEach(function (b) {
+        b.classList.toggle("ativo", b === botao);
+      });
+      document.querySelectorAll("[data-dash-painel]").forEach(function (p) {
+        p.hidden = p.getAttribute("data-dash-painel") !==
+          botao.getAttribute("data-dash-aba");
+      });
+    });
+  });
+
+  // Polling: KPIs, funil, saúde e gráfico atualizam sem recarregar.
+  function aplicar(dados) {
+    var k = dados.kpis || {};
+    dash.querySelectorAll("[data-kpi]").forEach(function (el) {
+      var chave = el.getAttribute("data-kpi");
+      if (chave in k) {
+        el.setAttribute("data-valor", k[chave] === null ? "" : k[chave]);
+        el.textContent = formatar(k[chave], el.getAttribute("data-formato"));
+      }
+    });
+    var detalheOnline = dash.querySelector('[data-kpi-detalhe="online_total"]');
+    if (detalheOnline) {
+      detalheOnline.textContent = k.online_empresas + " empresa(s) · " +
+        k.online_freelancers + " freelancer(s) · " + k.online_admin + " admin";
+    }
+    (dados.funil || []).forEach(function (etapa, i) {
+      var barra = dash.querySelector('[data-funil-barra="' + i + '"]');
+      var qtd = dash.querySelector('[data-funil-qtd="' + i + '"]');
+      var pct = dash.querySelector('[data-funil-pct="' + i + '"]');
+      if (barra) barra.style.width = etapa.pct + "%";
+      if (qtd) qtd.textContent = etapa.qtd.toLocaleString("pt-BR");
+      if (pct) pct.textContent = etapa.pct.toFixed(1).replace(".", ",") + "%";
+    });
+    var saude = dados.saude || {};
+    saude.sessoes_validas = k.sessoes_validas;
+    saude.bloqueados = k.bloqueados;
+    saude.avaliacoes_ocultas = k.avaliacoes_ocultas;
+    dash.querySelectorAll("[data-saude]").forEach(function (el) {
+      var chave = el.getAttribute("data-saude");
+      if (chave === "configurado") {
+        el.textContent = saude.configurado ? "sim" : "não";
+      } else if (chave in saude) {
+        el.textContent = typeof saude[chave] === "number"
+          ? saude[chave].toLocaleString("pt-BR") : saude[chave];
+      }
+    });
+    if (dados.serie) { serie = dados.serie; desenharGrafico(); }
+    var atualizado = dash.querySelector("[data-dash-atualizado]");
+    if (atualizado && dados.gerado_em) {
+      atualizado.textContent = "atualizado às " + dados.gerado_em.slice(11, 16);
+    }
+  }
+  function atualizar() {
+    if (document.hidden) return;
+    fetch("/admin/api/dashboard?periodo=" + periodo,
+          {credentials: "same-origin"})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) aplicar(d); })
+      .catch(function () {});
+  }
+  setInterval(atualizar, 30000);
+  document.addEventListener("visibilitychange", atualizar);
+})();
