@@ -132,3 +132,23 @@ legend{font-weight:700;color:var(--indigo);padding:0 .4rem}
   border:2px solid var(--ambar);box-shadow:var(--sombra)}
 .imagem-erro{color:var(--alerta);font-weight:600;margin:0}
 .acoes-imagem{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
+/* sino com contador, reputação, avaliações, instalar */
+.nav-inferior a{position:relative}
+.sino{font-size:.85em;margin-left:.25rem}
+.badge-contador{position:absolute;top:2px;right:8px;background:var(--alerta);
+  color:#fff;border-radius:999px;min-width:1.15rem;height:1.15rem;padding:0 .3rem;
+  font-size:.72rem;font-weight:800;display:inline-flex;align-items:center;
+  justify-content:center}
+.badge-contador[hidden]{display:none}
+.reputacao{color:var(--ambar-2);font-weight:700;font-size:.9em;white-space:nowrap}
+.reputacao.sem{color:var(--muted);font-weight:400}
+.estrelas{color:var(--ambar);letter-spacing:.1em}
+.avaliacao-form{margin-top:.6rem;border-top:1px solid var(--linha);padding-top:.6rem}
+.avaliacao-estrelas{display:flex;flex-direction:row-reverse;justify-content:flex-end;
+  gap:.15rem;font-size:1.9rem;line-height:1}
+.avaliacao-estrelas input{position:absolute;opacity:0;pointer-events:none}
+.avaliacao-estrelas label{color:#d8d2c4;cursor:pointer;transition:color .12s}
+.avaliacao-estrelas input:checked ~ label,
+.avaliacao-estrelas label:hover,
+.avaliacao-estrelas label:hover ~ label{color:var(--ambar)}
+.btn-ambar{background:linear-gradient(135deg,var(--ambar),var(--ambar-2))}

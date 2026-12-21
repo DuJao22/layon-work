@@ -127,3 +127,136 @@
     });
   });
 })();
+
+// PWA: service worker, instalar no telefone, sino e push.
+(function () {
+  var csrfMeta = document.querySelector("meta[name=csrf]");
+  var csrf = csrfMeta ? csrfMeta.content : "";
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  }
+
+  // Instalar: botão aparece quando o navegador oferece (Android/Chrome);
+  // no iPhone, instrução curta (Compartilhar -> Adicionar à Tela de Início).
+  var promptInstalar = null;
+  var botoes = document.querySelectorAll("[data-instalar]");
+  var dicasIos = document.querySelectorAll("[data-instalar-ios]");
+  var ehIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  var instalado = window.matchMedia("(display-mode: standalone)").matches ||
+    window.navigator.standalone === true;
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    promptInstalar = e;
+    botoes.forEach(function (b) { b.hidden = false; });
+  });
+  botoes.forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (!promptInstalar) return;
+      promptInstalar.prompt();
+      promptInstalar.userChoice.then(function () {
+        promptInstalar = null;
+        botoes.forEach(function (x) { x.hidden = true; });
+      });
+    });
+  });
+  if (ehIos && !instalado) {
+    dicasIos.forEach(function (d) { d.hidden = false; });
+  }
+
+  // Sino: contador de avisos sem recarregar (polling leve, pausa oculto).
+  var badge = document.querySelector("[data-avisos-badge]");
+  if (badge && csrf) {
+    function atualizarSino() {
+      if (document.hidden) return;
+      fetch("/api/avisos/contador", {credentials: "same-origin"})
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          if (!d) return;
+          badge.textContent = d.nao_lidas;
+          badge.hidden = !d.nao_lidas;
+        }).catch(function () {});
+    }
+    setInterval(atualizarSino, 30000);
+    document.addEventListener("visibilitychange", atualizarSino);
+  }
+
+  // Push: botão de ativar com estados (ativado/negado/não suportado).
+  var bloco = document.querySelector("[data-push-bloco]");
+  if (!bloco) return;
+  var estado = bloco.querySelector("[data-push-estado]");
+  var botao = bloco.querySelector("[data-push-ativar]");
+  function dizer(texto) { if (estado) estado.textContent = texto; }
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) ||
+      !("Notification" in window)) {
+    dizer(ehIos && !instalado
+      ? "No iPhone, instale o app na Tela de Início para ativar as notificações."
+      : "Este navegador não suporta notificações push. Os avisos continuam aqui no app, no sino.");
+    return;
+  }
+  if (Notification.permission === "denied") {
+    dizer("Notificações bloqueadas neste aparelho. Libere nas configurações do navegador para ativar.");
+    return;
+  }
+  function b64ParaBytes(b64) {
+    var pad = "=".repeat((4 - b64.length % 4) % 4);
+    var bruto = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    var bytes = new Uint8Array(bruto.length);
+    for (var i = 0; i < bruto.length; i++) bytes[i] = bruto.charCodeAt(i);
+    return bytes;
+  }
+  navigator.serviceWorker.ready.then(function (reg) {
+    return reg.pushManager.getSubscription();
+  }).then(function (assinatura) {
+    if (assinatura) {
+      dizer("✅ Notificações ativadas neste aparelho. Você é avisado quando chegar um novo freelancer ou uma confirmação.");
+      botao.hidden = true;
+    } else {
+      dizer("Ative para ser avisado no telefone quando chegar um novo freelancer interessado ou uma confirmação.");
+      botao.hidden = false;
+    }
+  }).catch(function () { dizer("Não consegui verificar este aparelho agora."); });
+
+  botao.addEventListener("click", function () {
+    botao.disabled = true;
+    Notification.requestPermission().then(function (permissao) {
+      if (permissao !== "granted") {
+        dizer("Permissão negada — os avisos continuam no sino do app.");
+        botao.disabled = false;
+        return null;
+      }
+      return fetch("/api/push/chave-publica", {credentials: "same-origin"})
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (!d.configurado || !d.chave_publica) {
+            dizer("Não foi possível ligar o push agora. Os avisos continuam no sino do app.");
+            botao.disabled = false;
+            return null;
+          }
+          return navigator.serviceWorker.ready.then(function (reg) {
+            return reg.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: b64ParaBytes(d.chave_publica)
+            });
+          });
+        });
+    }).then(function (assinatura) {
+      if (!assinatura) return;
+      var chaves = assinatura.toJSON().keys || {};
+      var corpo = new URLSearchParams({
+        csrf: csrf, endpoint: assinatura.endpoint,
+        p256dh: chaves.p256dh || "", auth: chaves.auth || ""
+      });
+      return fetch("/api/push/assinar", {
+        method: "POST", credentials: "same-origin", body: corpo
+      }).then(function (r) {
+        if (!r.ok) throw new Error("falhou");
+        dizer("✅ Notificações ativadas neste aparelho.");
+        botao.hidden = true;
+      });
+    }).catch(function () {
+      dizer("Algo falhou ao ativar — tente de novo em instantes.");
+      botao.disabled = false;
+    });
+  });
+})();
