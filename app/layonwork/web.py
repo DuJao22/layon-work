@@ -68,11 +68,17 @@ class App:
     def tratar(self, metodo, caminho, query, form, cookies, arquivos=None):
         token = cookies.get("sessao", "")
         usuario, papel = dom.sessao_usuario(self.db, token)
+        # HEAD (ex.: UptimeRobot) despacha como o GET correspondente, mas
+        # somente_leitura barra os efeitos colaterais que alguns GET têm
+        # (encerrar sessão, marcar avisos como lidos, gerar avisos de
+        # liberação). O handler suprime o corpo na resposta.
         ctx = {"usuario": usuario, "papel": papel, "token": token,
                "arquivos": arquivos or {},
+               "somente_leitura": metodo == "HEAD",
                "aviso": query.get("aviso", [None])[0]}
         try:
-            return self._despachar(metodo, caminho, query, form, ctx)
+            return self._despachar("GET" if metodo == "HEAD" else metodo,
+                                   caminho, query, form, ctx)
         except _Redirecionar as r:
             return self.redirecionar(r.destino)
         except dom.Erro as e:
@@ -182,6 +188,8 @@ class App:
             destino = "/empresa" if usuario["tipo"] == "empresa" else "/freelancer"
             return self.redirecionar(destino, self.cookie_sessao(token))
         if caminho == "/sair":
+            if ctx["somente_leitura"]:  # HEAD nunca encerra a sessão
+                return self.redirecionar("/")
             dom.encerrar_sessao(db, ctx["token"])
             return self.redirecionar("/", self.cookie_sessao(None))
 
@@ -224,7 +232,8 @@ class App:
             if not ctx["usuario"]:
                 return self.redirecionar("/login")
             avisos = dom.notificacoes_do_usuario(db, ctx["usuario"]["id"])
-            dom.marcar_notificacoes_lidas(db, ctx["usuario"]["id"])
+            if not ctx["somente_leitura"]:  # HEAD não marca como lido
+                dom.marcar_notificacoes_lidas(db, ctx["usuario"]["id"])
             hoje = date.today().isoformat()
             itens, grupo_atual = "", None
             for a in avisos:
@@ -447,7 +456,8 @@ class App:
         db, freelancer = self.db, ctx["usuario"]
         token_csrf = _csrf(ctx["token"])
         if caminho == "/freelancer" and metodo == "GET":
-            disponiveis = dom.diarias_disponiveis(db, freelancer["id"])
+            disponiveis = dom.diarias_disponiveis(
+                db, freelancer["id"], gerar_avisos=not ctx["somente_leitura"])
             minhas = dom.minhas_diarias(db, freelancer["id"])
             corpo = f"""
             <h1 class="com-avatar">{tpl.avatar(freelancer['nome'],
@@ -480,7 +490,9 @@ class App:
                         filtros[chave] = int(round(float(bruto) * 100))
                     except ValueError:
                         pass
-            disponiveis = dom.diarias_disponiveis(db, freelancer["id"], filtros)
+            disponiveis = dom.diarias_disponiveis(
+                db, freelancer["id"], filtros,
+                gerar_avisos=not ctx["somente_leitura"])
             categorias = [""] + dom.categorias_ativas(db)
             corpo = f"""
             <h1>Encontrar diárias</h1>
@@ -706,7 +718,7 @@ def criar_handler(app):
                     cookies[k] = v
             return cookies
 
-        def _atender(self, metodo):
+        def _atender(self, metodo, enviar_corpo=True):
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
             form, arquivos = {}, {}
@@ -743,16 +755,23 @@ def criar_handler(app):
                 headers = []
             self.send_response(status)
             self.send_header("Content-Type", tipo)
+            # HEAD: Content-Length é o do corpo que o GET devolveria,
+            # mas nenhum byte de corpo vai na resposta.
             self.send_header("Content-Length", str(len(corpo)))
             self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in headers:
                 self.send_header(k, v)
             self.end_headers()
-            if corpo:
+            if corpo and enviar_corpo:
                 self.wfile.write(corpo)
 
         def do_GET(self):
             self._atender("GET")
+
+        def do_HEAD(self):
+            # Monitores (UptimeRobot) checam com HEAD: mesmo status e
+            # cabeçalhos do GET, sem corpo e sem efeito colateral.
+            self._atender("HEAD", enviar_corpo=False)
 
         def do_POST(self):
             self._atender("POST")

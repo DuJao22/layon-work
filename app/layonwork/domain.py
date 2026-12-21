@@ -718,9 +718,11 @@ def diarias_da_empresa(db, empresa_id):
     return diarias
 
 
-def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None):
+def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None,
+                        gerar_avisos=True):
     """Diárias visíveis para o freelancer agora + gera notificações de
-    liberação (prioritária/geral) uma única vez por usuário/diária/fase."""
+    liberação (prioritária/geral) uma única vez por usuário/diária/fase.
+    gerar_avisos=False (HEAD) só lê, sem gravar notificação."""
     momento = momento or agora()
     filtros = filtros or {}
     diarias = db.query(
@@ -736,13 +738,13 @@ def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None):
         c = contagens(db, d["id"])
         f = fase(d, c["confirmados"], momento)
         prioritario = eh_prioritario(db, d["empresa_id"], freelancer_id)
-        if f == "prioritarios" and prioritario:
+        if gerar_avisos and f == "prioritarios" and prioritario:
             notificar(db, freelancer_id, "liberacao_prioritaria",
                       f"Abriu pra você primeiro: {d['funcao']}",
                       f"{d['empresa_nome']} liberou a diária de "
                       f"{d['data'][8:10]}/{d['data'][5:7]} para os prioritários.",
                       d["id"], chave=f"lib-pri:{freelancer_id}:{d['id']}")
-        elif f == "geral":
+        elif gerar_avisos and f == "geral":
             notificar(db, freelancer_id, "liberacao_geral",
                       f"Nova diária disponível: {d['funcao']}",
                       f"{d['empresa_nome']} abriu vagas para "
