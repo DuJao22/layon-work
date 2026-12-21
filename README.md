@@ -36,6 +36,7 @@ tests/
   test_vapid_auto.py      VAPID gerado/persistido sozinho, sem configurar
   test_admin_dashboard.py dashboard do admin: KPIs, presença, funil, série
   test_presenca_intro.py  intro cinematográfica, presença, pagamento, faltas
+  test_intro_logo.py      intro de marca com a logo, hero intacto, leve
 tools/
   gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
@@ -151,17 +152,24 @@ Decisões que importam:
   sempre mascarados), diárias recentes, moderação de avaliações e
   categorias. Coluna `sessoes.ultima_atividade_em` entra por migração
   idempotente.
-- **Intro cinematográfica na landing** (pedido de João em 2026-12-21;
-  referência 21st.dev: Cinematic Landing Hero #11494 + Shape Landing
-  Hero #524, implementação própria, zero biblioteca): hero índigo+âmbar
-  com formas/gradientes animados, entrada em estágios (marca → promessa
-  "diária publicada, prioritários primeiro" → CTA → selos de confiança:
-  CPF validado, avaliação dos dois lados, notificação no telefone),
-  parallax leve das formas e reveal dos 3 passos no scroll
-  (IntersectionObserver). O conteúdo nasce visível — sem JS ou com
-  `prefers-reduced-motion` nada fica escondido e nenhuma animação roda;
-  o CTA está na primeira tela e usuário logado vai direto ao painel.
-  Landing medida local: 4.526 B (1.727 B com gzip).
+- **Intro com a logo + hero cinematográfico** (pedidos de João em
+  2026-12-21; referências 21st.dev: Bracket Lock Logo Preloader #48312,
+  Vertical Cut Reveal #18595 e Text Reveal #23571 para a abertura;
+  Cinematic Landing Hero #11494 + Shape Landing Hero #524 para o hero —
+  implementação própria, zero biblioteca). Ao abrir deslogado (e na
+  abertura do app instalado), uma abertura de marca em tela cheia
+  índigo: brackets âmbar travando ao redor da logo, anel traçado, "L"
+  desenhado por stroke, brilho, nome "Layon Work" letra a letra,
+  tagline e barra de progresso — ~2s, botão **Pular**, toque/clique
+  pula, só na primeira visita da sessão (`sessionStorage`) e nunca
+  para usuário logado nem com `prefers-reduced-motion`; sem JS a
+  cortina se dissolve sozinha e há timeout de segurança. A logo é a
+  mesma marca dos ícones do PWA, recriada em SVG inline (também no
+  cabeçalho e no hero). Por baixo, o hero de sempre já pronto, só
+  polido: formas/gradientes animados, estágios marca → promessa
+  "diária publicada, prioritários primeiro" → CTA → selos de confiança,
+  parallax leve e reveal dos 3 passos no scroll. Landing medida
+  local: 7.945 B (2.542 B com gzip).
 - **Lista de presença, contabilidade e bloqueio por faltas** (regras de
   João em 2026-12-21, tudo no banco — tabelas `listas_presenca`,
   `presencas` e `bloqueios_falta`, migrações idempotentes): a partir do
@@ -254,7 +262,8 @@ python3 -m unittest discover -s tests -v
 
 ## Escopo
 
-Etapa 1 + evoluções de 2026-12-21: **intro cinematográfica** na landing,
+Etapa 1 + evoluções de 2026-12-21: **intro com a logo** e hero
+cinematográfico na landing,
 cadastro (telefone + CPF obrigatório validado, logo/foto opcionais) e
 login por telefone, publicação de diária, prioritários, liberação em
 duas fases, EU VOU, confirmação manual, desistência, **lista de
