@@ -10,11 +10,56 @@ import json
 import os
 import sqlite3
 import threading
+import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 
 
 class DBError(Exception):
     pass
+
+
+# Mensagens genéricas de configuração: NUNCA ecoam o valor recebido.
+# (No primeiro deploy real, TURSO_URL e TURSO_TOKEN foram colados trocados
+# e a exceção do urllib imprimiu o token nos logs. Nunca mais.)
+_ERRO_URL = ("TURSO_URL inválida — confira as variáveis de ambiente "
+             "(TURSO_URL é o endereço libsql://... do banco; "
+             "TURSO_TOKEN é o token — não trocar os dois)")
+_ERRO_TOKEN = ("TURSO_TOKEN inválido — confira as variáveis de ambiente "
+               "(TURSO_TOKEN é o token do banco; "
+               "TURSO_URL é o endereço libsql://... — não trocar os dois)")
+_ERRO_CONFIG = ("configuração do Turso incompleta — confira as variáveis "
+                "de ambiente (TURSO_URL e TURSO_TOKEN andam juntas)")
+
+
+def validar_turso_url(url):
+    """Valida o formato da TURSO_URL e devolve a base https normalizada.
+
+    Aceita somente libsql://host ou https://host, sem credenciais embutidas,
+    sem espaços e sem caminho. Qualquer outra coisa (inclusive um token
+    colado no lugar da URL) levanta DBError genérico, sem ecoar o valor.
+    """
+    texto = (url or "").strip()
+    if not texto or any(c.isspace() for c in texto):
+        raise DBError(_ERRO_URL)
+    if texto.startswith("libsql://"):
+        texto = "https://" + texto[len("libsql://"):]
+    partes = urlparse(texto)
+    if (partes.scheme != "https" or not partes.hostname
+            or partes.username or partes.password
+            or partes.path not in ("", "/")
+            or partes.query or partes.fragment):
+        raise DBError(_ERRO_URL)
+    return texto.rstrip("/")
+
+
+def _validar_turso_token(token):
+    """Token presente, sem espaços e sem cara de URL. Erro sem ecoar valor."""
+    texto = (token or "").strip()
+    if (not texto or any(c.isspace() for c in texto)
+            or "://" in texto):
+        raise DBError(_ERRO_TOKEN)
+    return texto
 
 
 def _turso_arg(value):
@@ -48,11 +93,10 @@ class TursoDB:
     nome = "turso"
 
     def __init__(self, url, token):
-        base = url.strip()
-        if base.startswith("libsql://"):
-            base = "https://" + base[len("libsql://"):]
-        self.base = base.rstrip("/")
-        self.token = token.strip()
+        # Validação de formato antes de qualquer uso: valor trocado/inválido
+        # falha aqui, com mensagem genérica que não contém o valor recebido.
+        self.base = validar_turso_url(url)
+        self.token = _validar_turso_token(token)
 
     def _pipeline(self, statements):
         reqs = [
@@ -69,12 +113,24 @@ class TursoDB:
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode())
-        except Exception as e:  # rede, HTTP, JSON
-            raise DBError(f"falha ao falar com o Turso: {e}") from e
+        except urllib.error.HTTPError as e:
+            # Só o código HTTP: a exceção original carrega a URL e nunca
+            # pode ir para log/página (from None corta a cadeia).
+            raise DBError(
+                f"falha ao falar com o Turso (HTTP {e.code}) — "
+                "confira as variáveis de ambiente") from None
+        except Exception:
+            # Rede, timeout ou JSON inválido: mensagem genérica, sem ecoar
+            # URL, token ou qualquer detalhe da exceção original.
+            raise DBError(
+                "falha ao falar com o Turso — confira as variáveis "
+                "de ambiente e tente de novo") from None
         results = []
         for item in data.get("results", []):
             if item.get("type") == "error":
-                raise DBError("erro do Turso: " + str(item.get("error")))
+                # Não ecoar o erro do servidor: pode conter dados da
+                # requisição. Mensagem genérica sempre.
+                raise DBError("erro do Turso ao executar a operação")
             if item.get("type") == "ok" and item.get("response", {}).get("type") == "execute":
                 results.append(item["response"]["result"])
         return results
@@ -125,12 +181,20 @@ class LocalDB:
 
 
 def abrir_banco():
-    """Turso se configurado; senão SQLite local. Retorna (db, configurado)."""
+    """Turso se configurado; senão SQLite local. Retorna (db, configurado).
+
+    Se qualquer variável do Turso estiver presente, as duas são obrigatórias
+    e validadas: configuração pela metade ou inválida falha de forma clara
+    (DBError genérico, sem ecoar valores) em vez de cair em silêncio para o
+    banco local fingindo estar configurado.
+    """
     turso_url = os.environ.get("TURSO_URL", "").strip()
     turso_token = os.environ.get("TURSO_TOKEN", "").strip()
     admin_ok = bool(os.environ.get("ADMIN_USUARIO", "").strip()
                     and os.environ.get("ADMIN_SENHA", ""))
-    if turso_url and turso_token:
+    if turso_url or turso_token:
+        if not (turso_url and turso_token):
+            raise DBError(_ERRO_CONFIG)
         return TursoDB(turso_url, turso_token), bool(admin_ok)
     path = os.environ.get("LAYONWORK_DB", "").strip() or os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

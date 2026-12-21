@@ -88,9 +88,13 @@ class App:
                 corpo = {"ok": True, "servico": "layon-work", "banco": db.nome,
                          "configurado": self.configurado}
                 status = 200
-            except Exception as e:
+            except Exception:
+                # Erro genérico: detalhe de exceção pode conter URL/segredo
+                # e o health é público. Nunca ecoar str(e) aqui.
                 corpo = {"ok": False, "servico": "layon-work", "banco": db.nome,
-                         "configurado": self.configurado, "erro": str(e)}
+                         "configurado": self.configurado,
+                         "erro": "banco indisponível — confira as variáveis "
+                                 "de ambiente"}
                 status = 503
             return status, "application/json", json.dumps(corpo).encode(), []
         if caminho.startswith("/static/"):
@@ -559,8 +563,12 @@ def criar_handler(app):
                 status, tipo, corpo, headers = app.tratar(
                     metodo, parsed.path, query, form, self._cookies())
             except Exception as e:  # nunca derruba o servidor
+                # Página e log genéricos: str(e) pode conter URL, token ou
+                # senha (ex.: exceção de rede do cliente Turso). Só o tipo.
+                print(f"erro interno: {type(e).__name__}", flush=True)
                 status, tipo = 500, "text/html; charset=utf-8"
-                corpo = f"<h1>Erro interno</h1><p>{esc(str(e))}</p>".encode()
+                corpo = ("<h1>Erro interno</h1><p>Algo falhou por aqui — "
+                         "tente de novo em instantes.</p>").encode()
                 headers = []
             self.send_response(status)
             self.send_header("Content-Type", tipo)
