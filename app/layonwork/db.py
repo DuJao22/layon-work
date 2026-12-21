@@ -236,7 +236,8 @@ SCHEMA = [
         usuario_id INTEGER,
         papel TEXT NOT NULL,
         criado_em TEXT NOT NULL,
-        expira_em TEXT NOT NULL
+        expira_em TEXT NOT NULL,
+        ultima_atividade_em TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS categorias (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -347,6 +348,20 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_avaliacoes_avaliado ON avaliacoes(avaliado_id, oculta)",
     "CREATE INDEX IF NOT EXISTS idx_avaliacoes_diaria ON avaliacoes(diaria_id)",
     "CREATE INDEX IF NOT EXISTS idx_push_usuario ON push_assinaturas(usuario_id)",
+    # Dashboard do admin: séries por dia, presença e recortes sem varrer
+    # tabela inteira a cada polling.
+    "CREATE INDEX IF NOT EXISTS idx_usuarios_tipo_criado ON usuarios(tipo, criado_em)",
+    "CREATE INDEX IF NOT EXISTS idx_diarias_criado ON diarias(criado_em)",
+    "CREATE INDEX IF NOT EXISTS idx_diarias_categoria ON diarias(categoria)",
+    "CREATE INDEX IF NOT EXISTS idx_diarias_cidade ON diarias(cidade)",
+    "CREATE INDEX IF NOT EXISTS idx_interesses_criado ON interesses(criado_em)",
+    "CREATE INDEX IF NOT EXISTS idx_interesses_status_atualizado "
+    "ON interesses(status, atualizado_em)",
+    "CREATE INDEX IF NOT EXISTS idx_avaliacoes_criado ON avaliacoes(criado_em)",
+    # idx_sessoes_atividade fica fora do SCHEMA: em banco antigo a coluna
+    # só nasce na migração abaixo, e índice antes dela quebraria a subida.
+    "CREATE INDEX IF NOT EXISTS idx_notificacoes_criado ON notificacoes(criado_em)",
+    "CREATE INDEX IF NOT EXISTS idx_auditoria_criado ON auditoria(criado_em)",
 ]
 
 CATEGORIAS_INICIAIS = [
@@ -366,6 +381,14 @@ def inicializar(db):
         db.execute("ALTER TABLE usuarios ADD COLUMN cpf TEXT")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_cpf "
                "ON usuarios(cpf)")
+    # Migração idempotente: presença ("online agora" na dashboard do
+    # admin) precisa da última atividade de cada sessão. Sessões antigas
+    # ficam NULL = não contam como online até a próxima requisição.
+    colunas_sessao = [l["name"] for l in db.query("PRAGMA table_info(sessoes)")]
+    if "ultima_atividade_em" not in colunas_sessao:
+        db.execute("ALTER TABLE sessoes ADD COLUMN ultima_atividade_em TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_sessoes_atividade "
+               "ON sessoes(ultima_atividade_em)")
     # Um INSERT só (antes eram 9 roundtrips ao Turso a cada subida).
     valores = ",".join("(?) " for _ in CATEGORIAS_INICIAIS).replace(" ", "")
     db.execute(f"INSERT OR IGNORE INTO categorias (nome) VALUES {valores}",

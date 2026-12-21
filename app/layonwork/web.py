@@ -80,7 +80,23 @@ class App:
         self.db = db
         self.configurado = bool(configurado)
         self._categorias_cache = (0, [])
+        import time as _time
+        self._subiu_em = _time.monotonic()
         inicializar(db)
+
+    def uptime_texto(self):
+        import time as _time
+        seg = int(_time.monotonic() - self._subiu_em)
+        dias, resto = divmod(seg, 86400)
+        horas, resto = divmod(resto, 3600)
+        minutos, segundos = divmod(resto, 60)
+        if dias:
+            return f"{dias}d {horas}h"
+        if horas:
+            return f"{horas}h {minutos}min"
+        if minutos:
+            return f"{minutos}min {segundos}s"
+        return f"{segundos}s"
 
     def categorias(self):
         """Categorias mudam raramente: cache de 60s evita roundtrip."""
@@ -129,7 +145,10 @@ class App:
     def tratar(self, metodo, caminho, query, form, cookies, arquivos=None,
                cabecalhos=None):
         token = cookies.get("sessao", "")
-        usuario, papel = dom.sessao_usuario(self.db, token)
+        # HEAD nunca carimba atividade (presença só conta requisição real;
+        # o ping do UptimeRobot não finge usuário online).
+        usuario, papel = dom.sessao_usuario(
+            self.db, token, registrar_atividade=metodo != "HEAD")
         # HEAD (ex.: UptimeRobot) despacha como o GET correspondente, mas
         # somente_leitura barra os efeitos colaterais que alguns GET têm
         # (encerrar sessão, marcar avisos como lidos, gerar avisos de
@@ -347,9 +366,23 @@ class App:
             token = dom.criar_sessao(db, None, "admin")
             dom.auditar(db, "admin", "login_admin")
             return self.redirecionar("/admin", self.cookie_sessao(token))
+        if caminho == "/admin/api/dashboard":
+            # Polling da dashboard: JSON só para admin logado (401, sem
+            # redirect, para o JS saber que a sessão caiu).
+            if ctx["papel"] != "admin":
+                return 401, "application/json", b'{"erro":"nao autorizado"}', \
+                    [("Cache-Control", "no-store")]
+            periodo = 14 if query.get("periodo", ["30"])[0] == "14" else 30
+            dados = dom.dashboard_admin(db, periodo)
+            dados["saude"].update({
+                "banco": db.nome, "configurado": self.configurado,
+                "uptime": self.uptime_texto()})
+            return 200, "application/json", json.dumps(
+                dados, ensure_ascii=False).encode(), \
+                [("Cache-Control", "no-store")]
         if caminho.startswith("/admin"):
             self.exigir(ctx, "admin")
-            return self._admin(metodo, caminho, form, ctx)
+            return self._admin(metodo, caminho, query, form, ctx)
 
         # empresa
         if caminho.startswith("/empresa"):
@@ -780,7 +813,7 @@ class App:
         return self.pagina(ctx, "Não encontrado", "<h1>Página não encontrada</h1>", status=404)
 
     # ---------------------------------------------------------------- admin
-    def _admin(self, metodo, caminho, form, ctx):
+    def _admin(self, metodo, caminho, query, form, ctx):
         db = self.db
         token_csrf = _csrf(ctx["token"])
         if metodo == "POST":
@@ -809,7 +842,13 @@ class App:
                 db.execute("UPDATE categorias SET ativa = 0 WHERE id = ?", (int(m.group(1)),))
                 dom.auditar(db, "admin", "categoria_desativar", m.group(1))
                 return self.redirecionar("/admin?aviso=Categoria+desativada")
-        usuarios = db.query("SELECT * FROM usuarios ORDER BY tipo, nome")
+        # Dashboard dinâmica (5 consultas agregadas) + gestão abaixo.
+        periodo = 14 if query.get("periodo", ["30"])[0] == "14" else 30
+        dados = dom.dashboard_admin(db, periodo)
+        # Só os campos exibidos: nunca senha_hash; telefone vai mascarado.
+        usuarios = db.query(
+            "SELECT id, tipo, nome, telefone, cpf, cidade, bloqueado, "
+            "criado_em FROM usuarios ORDER BY tipo, nome LIMIT 200")
         diarias = db.query(
             "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
             "JOIN usuarios u ON u.id = d.empresa_id ORDER BY d.id DESC LIMIT 50")
@@ -827,7 +866,7 @@ class App:
             linhas_usuarios += f"""<article class="cartao pessoa">
               <h3>{esc(u['nome'])} <span class="badge neutro">{esc(u['tipo'])}</span>
               {'<span class="badge alerta">bloqueado</span>' if u['bloqueado'] else ''}</h3>
-              <p class="meta">{esc(u['telefone'])} · CPF {esc(dom.mascarar_cpf(u.get('cpf')))} ·
+              <p class="meta">{esc(tpl.mascarar_telefone(u['telefone']))} · CPF {esc(dom.mascarar_cpf(u.get('cpf')))} ·
               {esc(u['cidade'])} · desde {tpl.data_br(u['criado_em'])}</p>
               <form method="post" class="inline" action="/admin/usuarios/{u['id']}/{acao}">
               {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">{acao.capitalize()}</button></form>
@@ -859,23 +898,34 @@ class App:
               {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">{acao.capitalize()}</button></form>
             </article>"""
         linhas_avaliacoes = linhas_avaliacoes or '<p class="vazio">Nenhuma avaliação ainda.</p>'
-        corpo = f"""
-        <h1>Administração</h1>
-        <p class="meta">Banco: {esc(db.nome)} · configurado: {'sim' if self.configurado else 'não'}</p>
-        <h2>Empresas e freelancers ({len(usuarios)})</h2>
-        {linhas_usuarios or '<p class="vazio">Nenhum usuário ainda.</p>'}
-        <h2>Diárias recentes</h2>{linhas_diarias}
-        <h2>Avaliações recentes (moderação)</h2>
-        {linhas_avaliacoes}
-        <h2>Categorias</h2>
-        <form method="post" action="/admin/categorias" class="cartao form">
-          {tpl.csrf(token_csrf)}
-          {tpl.campo("Nova categoria", "nome", "", obrigatorio=True)}
-          <button class="btn" type="submit">Adicionar</button>
-        </form>
-        {linhas_categorias}"""
-        return self.pagina(ctx, "Administração", corpo)
-
+        total_usuarios = dados["kpis"]["empresas"] + dados["kpis"]["freelancers"]
+        secoes = f"""
+        <section data-dash-painel="usuarios">
+          <h2>Empresas e freelancers ({total_usuarios})</h2>
+          {linhas_usuarios or '<p class="vazio">Nenhum usuário ainda.</p>'}
+        </section>
+        <section data-dash-painel="diarias" hidden>
+          <h2>Diárias recentes</h2>{linhas_diarias}
+        </section>
+        <section data-dash-painel="avaliacoes" hidden>
+          <h2>Avaliações recentes (moderação)</h2>
+          {linhas_avaliacoes}
+        </section>
+        <section data-dash-painel="categorias" hidden>
+          <h2>Categorias</h2>
+          <form method="post" action="/admin/categorias" class="cartao form">
+            {tpl.csrf(token_csrf)}
+            {tpl.campo("Nova categoria", "nome", "", obrigatorio=True)}
+            <button class="btn" type="submit">Adicionar</button>
+          </form>
+          {linhas_categorias}
+        </section>"""
+        corpo = tpl.dashboard_admin(
+            dados,
+            {"banco": db.nome, "configurado": self.configurado,
+             "uptime": self.uptime_texto()},
+            secoes)
+        return self.pagina(ctx, "Administração geral", corpo)
 
 class _Redirecionar(Exception):
     def __init__(self, destino):

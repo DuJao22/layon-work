@@ -280,24 +280,35 @@ def autenticar(db, telefone, senha):
 
 def criar_sessao(db, usuario_id, papel):
     token = secrets.token_urlsafe(32)
-    db.execute("INSERT INTO sessoes (token, usuario_id, papel, criado_em, expira_em) "
-               "VALUES (?,?,?,?,?)",
+    db.execute("INSERT INTO sessoes (token, usuario_id, papel, criado_em, "
+               "expira_em, ultima_atividade_em) VALUES (?,?,?,?,?,?)",
                (token, usuario_id, papel, fmt_dt(agora()),
-                fmt_dt(agora() + timedelta(days=SESSAO_DIAS))))
+                fmt_dt(agora() + timedelta(days=SESSAO_DIAS)),
+                fmt_dt(agora())))
     return token
 
 
-def sessao_usuario(db, token):
+# Presença na dashboard do admin: "online agora" = sessão válida com
+# atividade nos últimos 15 minutos. A atividade é carimbada no máximo
+# 1x/minuto por sessão (não vira escrita a cada requisição).
+JANELA_ONLINE_MIN = 15
+_ATIVIDADE_THROTTLE_SEG = 60
+
+
+def sessao_usuario(db, token, registrar_atividade=True):
     """Retorna (usuario|None, papel) ou (None, None).
 
     Uma consulta só (antes eram 2–3): sessão + usuário + imagem +
     reputação + contador de avisos não lidos, tudo com JOIN/subconsulta.
     O usuário devolvido traz `avisos_nao_lidos` para o sino da interface.
+    `registrar_atividade=False` (HEAD) nunca escreve: presença só conta
+    requisição de verdade.
     """
     if not token:
         return None, None
     linhas = db.query(
-        "SELECT s.papel AS sessao_papel, s.expira_em, u.*, "
+        "SELECT s.papel AS sessao_papel, s.expira_em, "
+        "s.ultima_atividade_em AS sessao_atividade, u.*, "
         "(i.usuario_id IS NOT NULL) AS tem_imagem, "
         "i.atualizado_em AS imagem_em, " + _REPUTACAO.format(alias="u") + ", "
         "(SELECT COUNT(*) FROM notificacoes n "
@@ -311,12 +322,18 @@ def sessao_usuario(db, token):
     if parse_dt(s["expira_em"]) < agora():
         db.execute("DELETE FROM sessoes WHERE token = ?", (token,))
         return None, None
+    if registrar_atividade:
+        ultima = parse_dt(s.get("sessao_atividade"))
+        if ultima is None or (agora() - ultima).total_seconds() \
+                >= _ATIVIDADE_THROTTLE_SEG:
+            db.execute("UPDATE sessoes SET ultima_atividade_em = ? "
+                       "WHERE token = ?", (fmt_dt(agora()), token))
     if s["sessao_papel"] == "admin":
         return None, "admin"
     if not s["id"] or s["bloqueado"]:
         return None, None
     usuario = {k: v for k, v in s.items()
-               if k not in ("sessao_papel", "expira_em")}
+               if k not in ("sessao_papel", "expira_em", "sessao_atividade")}
     return usuario, usuario["tipo"]
 
 
@@ -1056,3 +1073,337 @@ def assinaturas_push(db, usuario_id):
 def remover_assinatura_morta(db, endpoint):
     """Push service respondeu 404/410: assinatura morreu, apaga."""
     db.execute("DELETE FROM push_assinaturas WHERE endpoint = ?", (endpoint,))
+
+
+# ------------------------------------------------------- dashboard do admin
+# Números REAIS do banco, em poucas consultas agregadas (5 no total):
+# 1) KPIs + funil + saúde + período anterior, 2) série por dia,
+# 3) recortes categoria/cidade, 4) rankings, 5) linha do tempo.
+# O polling da dashboard repete só essas 5 — nada de N+1 no Turso.
+
+def _variacao(atual, anterior):
+    """Variação % vs período anterior; None quando não há base (anterior
+    zero) — a tela mostra 'novo' em vez de inventar percentual."""
+    if not anterior:
+        return None
+    return round(100.0 * (atual - anterior) / anterior, 1)
+
+
+def dashboard_admin(db, periodo_dias=30, momento=None):
+    """Retrato completo da operação para o admin geral.
+
+    Definições (as mesmas exibidas na tela):
+    - online agora: sessão válida com atividade nos últimos
+      JANELA_ONLINE_MIN minutos (usuário contado 1x, mesmo com 2 aparelhos);
+    - diárias abertas: ativas, ainda não começaram e com vaga livre;
+    - mão de obra conseguida: interesses confirmados;
+    - diárias concluídas: ativas, término já passou e com confirmado;
+    - valor: valor da diária × confirmados (o que a mão de obra rendeu
+      em diárias confirmadas/concluídas — informativo, sem pagamento).
+    """
+    momento = momento or agora()
+    periodo = 14 if int(periodo_dias or 30) == 14 else 30
+    hoje = momento.date()
+    inicio_periodo = hoje - timedelta(days=periodo - 1)
+    inicio_anterior = inicio_periodo - timedelta(days=periodo)
+    amanha = hoje + timedelta(days=1)
+    agora_txt = fmt_dt(momento)
+    limite_online = fmt_dt(momento - timedelta(minutes=JANELA_ONLINE_MIN))
+    p_ini = inicio_periodo.isoformat()
+    p_ant = inicio_anterior.isoformat()
+    p_fim = amanha.isoformat()
+
+    # -- 1) KPIs + funil + saúde + comparativo de período, numa consulta só
+    k = db.query(
+        "SELECT "
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='empresa') AS empresas, "
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='freelancer') AS freelancers, "
+        "(SELECT COUNT(*) FROM usuarios WHERE bloqueado=1) AS bloqueados, "
+        "(SELECT COUNT(DISTINCT CASE WHEN usuario_id IS NOT NULL "
+        "  THEN papel || ':' || usuario_id ELSE 'admin:' || token END) "
+        " FROM sessoes WHERE expira_em > ? AND ultima_atividade_em >= ?) "
+        "  AS online_total, "
+        "(SELECT COUNT(DISTINCT usuario_id) FROM sessoes "
+        " WHERE papel='empresa' AND expira_em > ? "
+        "   AND ultima_atividade_em >= ?) AS online_empresas, "
+        "(SELECT COUNT(DISTINCT usuario_id) FROM sessoes "
+        " WHERE papel='freelancer' AND expira_em > ? "
+        "   AND ultima_atividade_em >= ?) AS online_freelancers, "
+        "(SELECT COUNT(*) FROM sessoes WHERE papel='admin' "
+        "   AND expira_em > ? AND ultima_atividade_em >= ?) AS online_admin, "
+        "(SELECT COUNT(*) FROM sessoes WHERE expira_em > ?) AS sessoes_validas, "
+        "(SELECT COUNT(*) FROM diarias) AS diarias_total, "
+        "(SELECT COUNT(*) FROM diarias d WHERE d.status='ativa' "
+        "   AND d.inicio > ? AND (SELECT COUNT(*) FROM interesses i "
+        "     WHERE i.diaria_id=d.id AND i.status='confirmado') < d.vagas) "
+        "  AS diarias_abertas, "
+        "(SELECT COUNT(*) FROM diarias WHERE data = ? "
+        "   AND status <> 'cancelada') AS diarias_hoje, "
+        "(SELECT COALESCE(SUM(vagas),0) FROM diarias "
+        "  WHERE status <> 'cancelada') AS vagas_ofertadas, "
+        "(SELECT COUNT(*) FROM interesses) AS eu_vou_total, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='interessado') "
+        "  AS aguardando, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='confirmado') "
+        "  AS confirmados, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='nao_confirmado') "
+        "  AS nao_confirmados, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='desistiu') "
+        "  AS desistencias, "
+        "(SELECT COUNT(*) FROM diarias d WHERE d.status='ativa' "
+        "   AND d.termino <= ? AND EXISTS (SELECT 1 FROM interesses i "
+        "     WHERE i.diaria_id=d.id AND i.status='confirmado')) "
+        "  AS diarias_concluidas, "
+        "(SELECT COUNT(*) FROM diarias d WHERE EXISTS (SELECT 1 "
+        "   FROM interesses i WHERE i.diaria_id=d.id "
+        "     AND i.status <> 'cancelado')) AS funil_com_interessados, "
+        "(SELECT COUNT(*) FROM diarias d WHERE d.status <> 'cancelada' "
+        "   AND (SELECT COUNT(*) FROM interesses i WHERE i.diaria_id=d.id "
+        "     AND i.status='confirmado') >= d.vagas) AS funil_preenchidas, "
+        "(SELECT COALESCE(SUM(d.valor_centavos),0) FROM interesses i "
+        "  JOIN diarias d ON d.id=i.diaria_id WHERE i.status='confirmado') "
+        "  AS valor_confirmadas_centavos, "
+        "(SELECT COALESCE(SUM(d.valor_centavos),0) FROM interesses i "
+        "  JOIN diarias d ON d.id=i.diaria_id WHERE i.status='confirmado' "
+        "    AND d.status='ativa' AND d.termino <= ?) "
+        "  AS valor_concluidas_centavos, "
+        "(SELECT AVG(estrelas) FROM avaliacoes WHERE oculta=0) "
+        "  AS avaliacao_media, "
+        "(SELECT COUNT(*) FROM avaliacoes WHERE oculta=0) AS avaliacoes_qtd, "
+        "(SELECT COUNT(*) FROM avaliacoes WHERE oculta=1) "
+        "  AS avaliacoes_ocultas, "
+        "(SELECT COUNT(*) FROM notificacoes) AS notificacoes_total, "
+        "(SELECT COUNT(*) FROM notificacoes WHERE lida=0) "
+        "  AS notificacoes_nao_lidas, "
+        "(SELECT COUNT(*) FROM push_assinaturas) AS push_assinaturas, "
+        "(SELECT COUNT(*) FROM prioritarios) AS prioritarios_total, "
+        "(SELECT COUNT(*) FROM prioritarios WHERE freelancer_id IS NOT NULL) "
+        "  AS prioritarios_vinculados, "
+        "(SELECT COUNT(*) FROM imagens_perfil) AS imagens_total, "
+        "(SELECT COUNT(*) FROM categorias WHERE ativa=1) AS categorias_ativas, "
+        "(SELECT COUNT(*) FROM auditoria) AS auditoria_total, "
+        # período atual x anterior (cadastros, diárias, EU VOU, confirmações)
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='empresa' "
+        "   AND criado_em >= ? AND criado_em < ?) AS cad_empresas, "
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='empresa' "
+        "   AND criado_em >= ? AND criado_em < ?) AS cad_empresas_ant, "
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='freelancer' "
+        "   AND criado_em >= ? AND criado_em < ?) AS cad_freelancers, "
+        "(SELECT COUNT(*) FROM usuarios WHERE tipo='freelancer' "
+        "   AND criado_em >= ? AND criado_em < ?) AS cad_freelancers_ant, "
+        "(SELECT COUNT(*) FROM diarias WHERE criado_em >= ? "
+        "   AND criado_em < ?) AS diarias_periodo, "
+        "(SELECT COUNT(*) FROM diarias WHERE criado_em >= ? "
+        "   AND criado_em < ?) AS diarias_periodo_ant, "
+        "(SELECT COUNT(*) FROM interesses WHERE criado_em >= ? "
+        "   AND criado_em < ?) AS eu_vou_periodo, "
+        "(SELECT COUNT(*) FROM interesses WHERE criado_em >= ? "
+        "   AND criado_em < ?) AS eu_vou_periodo_ant, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='confirmado' "
+        "   AND atualizado_em >= ? AND atualizado_em < ?) "
+        "  AS confirmados_periodo, "
+        "(SELECT COUNT(*) FROM interesses WHERE status='confirmado' "
+        "   AND atualizado_em >= ? AND atualizado_em < ?) "
+        "  AS confirmados_periodo_ant",
+        (agora_txt, limite_online, agora_txt, limite_online,
+         agora_txt, limite_online, agora_txt, limite_online, agora_txt,
+         agora_txt, hoje.isoformat(), agora_txt, agora_txt,
+         p_ini, p_fim, p_ant, p_ini, p_ini, p_fim, p_ant, p_ini,
+         p_ini, p_fim, p_ant, p_ini, p_ini, p_fim, p_ant, p_ini,
+         p_ini, p_fim, p_ant, p_ini))[0]
+
+    # -- 2) série por dia (cadastros, diárias, EU VOU, confirmações)
+    serie = db.query(
+        "WITH RECURSIVE dias(dia) AS ("
+        "  SELECT ? UNION ALL SELECT date(dia, '+1 day') FROM dias "
+        "  WHERE dia < ?) "
+        "SELECT dia, "
+        "(SELECT COUNT(*) FROM usuarios u WHERE u.tipo='empresa' "
+        "   AND u.criado_em >= dia AND u.criado_em < date(dia,'+1 day')) "
+        "  AS empresas, "
+        "(SELECT COUNT(*) FROM usuarios u WHERE u.tipo='freelancer' "
+        "   AND u.criado_em >= dia AND u.criado_em < date(dia,'+1 day')) "
+        "  AS freelancers, "
+        "(SELECT COUNT(*) FROM diarias d WHERE d.criado_em >= dia "
+        "   AND d.criado_em < date(dia,'+1 day')) AS diarias, "
+        "(SELECT COUNT(*) FROM interesses i WHERE i.criado_em >= dia "
+        "   AND i.criado_em < date(dia,'+1 day')) AS eu_vou, "
+        "(SELECT COUNT(*) FROM interesses i WHERE i.status='confirmado' "
+        "   AND i.atualizado_em >= dia "
+        "   AND i.atualizado_em < date(dia,'+1 day')) AS confirmados "
+        "FROM dias ORDER BY dia",
+        (p_ini, hoje.isoformat()))
+
+    # -- 3) recortes: categoria e cidade (top 8 de cada)
+    recortes = db.query(
+        "SELECT * FROM (SELECT 'categoria' AS tipo, "
+        "  COALESCE(NULLIF(categoria,''),'Sem categoria') AS rotulo, "
+        "  COUNT(*) AS diarias, COALESCE(SUM(vagas),0) AS vagas "
+        "  FROM diarias WHERE status <> 'cancelada' GROUP BY rotulo "
+        "  ORDER BY diarias DESC, rotulo LIMIT 8) "
+        "UNION ALL "
+        "SELECT * FROM (SELECT 'cidade' AS tipo, "
+        "  COALESCE(NULLIF(cidade,''),'Sem cidade') AS rotulo, "
+        "  COUNT(*) AS diarias, COALESCE(SUM(vagas),0) AS vagas "
+        "  FROM diarias WHERE status <> 'cancelada' GROUP BY rotulo "
+        "  ORDER BY diarias DESC, rotulo LIMIT 8)")
+
+    # -- 4) rankings: empresas mais ativas e freelancers mais confirmados
+    rankings = db.query(
+        "SELECT * FROM (SELECT 'empresa' AS tipo, u.nome AS nome, "
+        "  COUNT(DISTINCT d.id) AS diarias, "
+        "  (SELECT COUNT(*) FROM interesses i JOIN diarias dd "
+        "     ON dd.id=i.diaria_id WHERE dd.empresa_id=u.id "
+        "     AND i.status='confirmado') AS confirmados, "
+        "  (SELECT COALESCE(SUM(dd.valor_centavos),0) FROM interesses i "
+        "     JOIN diarias dd ON dd.id=i.diaria_id "
+        "     WHERE dd.empresa_id=u.id AND i.status='confirmado') "
+        "    AS valor_centavos, "
+        "  (SELECT AVG(a.estrelas) FROM avaliacoes a "
+        "     WHERE a.avaliado_id=u.id AND a.oculta=0) AS avaliacao_media "
+        "  FROM usuarios u JOIN diarias d ON d.empresa_id=u.id "
+        "  WHERE u.tipo='empresa' GROUP BY u.id "
+        "  ORDER BY confirmados DESC, diarias DESC, u.nome LIMIT 5) "
+        "UNION ALL "
+        "SELECT * FROM (SELECT 'freelancer' AS tipo, u.nome AS nome, "
+        "  (SELECT COUNT(*) FROM interesses i WHERE i.freelancer_id=u.id) "
+        "    AS diarias, "
+        "  COUNT(*) AS confirmados, "
+        "  COALESCE(SUM(d.valor_centavos),0) AS valor_centavos, "
+        "  (SELECT AVG(a.estrelas) FROM avaliacoes a "
+        "     WHERE a.avaliado_id=u.id AND a.oculta=0) AS avaliacao_media "
+        "  FROM usuarios u JOIN interesses i ON i.freelancer_id=u.id "
+        "    AND i.status='confirmado' "
+        "  JOIN diarias d ON d.id=i.diaria_id "
+        "  WHERE u.tipo='freelancer' GROUP BY u.id "
+        "  ORDER BY confirmados DESC, valor_centavos DESC, u.nome LIMIT 5)")
+
+    # -- 5) linha do tempo: últimas atividades (sem telefone/CPF)
+    atividades = db.query(
+        "SELECT * FROM ("
+        "  SELECT 'cadastro' AS tipo, criado_em AS quando, "
+        "    nome || ' entrou como ' || tipo AS titulo, cidade AS detalhe "
+        "    FROM usuarios ORDER BY id DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'diaria', d.criado_em, u.nome || ' publicou: ' || d.funcao, "
+        "    d.cidade || ' · ' || d.vagas || ' vaga(s)' "
+        "    FROM diarias d JOIN usuarios u ON u.id=d.empresa_id "
+        "    ORDER BY d.id DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'eu_vou', i.criado_em, "
+        "    f.nome || ' clicou EU VOU em ' || d.funcao, u.nome "
+        "    FROM interesses i JOIN usuarios f ON f.id=i.freelancer_id "
+        "    JOIN diarias d ON d.id=i.diaria_id "
+        "    JOIN usuarios u ON u.id=d.empresa_id "
+        "    ORDER BY i.id DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'confirmacao', i.atualizado_em, "
+        "    f.nome || ' confirmado em ' || d.funcao, u.nome "
+        "    FROM interesses i JOIN usuarios f ON f.id=i.freelancer_id "
+        "    JOIN diarias d ON d.id=i.diaria_id "
+        "    JOIN usuarios u ON u.id=d.empresa_id "
+        "    WHERE i.status='confirmado' "
+        "    ORDER BY i.atualizado_em DESC, i.id DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'avaliacao', a.criado_em, "
+        "    u.nome || ' avaliou ' || v.nome || ' com ' || a.estrelas "
+        "      || ' estrela(s)', d.funcao "
+        "    FROM avaliacoes a JOIN usuarios u ON u.id=a.avaliador_id "
+        "    JOIN usuarios v ON v.id=a.avaliado_id "
+        "    JOIN diarias d ON d.id=a.diaria_id "
+        "    ORDER BY a.id DESC LIMIT 10) "
+        "ORDER BY quando DESC LIMIT 20")
+
+    publicadas = k["diarias_total"]
+    def pct(parte):
+        return round(100.0 * parte / publicadas, 1) if publicadas else 0.0
+
+    return {
+        "gerado_em": agora_txt,
+        "periodo_dias": periodo,
+        "janela_online_min": JANELA_ONLINE_MIN,
+        "kpis": {
+            "empresas": k["empresas"],
+            "freelancers": k["freelancers"],
+            "bloqueados": k["bloqueados"],
+            "online_total": k["online_total"],
+            "online_empresas": k["online_empresas"],
+            "online_freelancers": k["online_freelancers"],
+            "online_admin": k["online_admin"],
+            "sessoes_validas": k["sessoes_validas"],
+            "diarias_total": publicadas,
+            "diarias_abertas": k["diarias_abertas"],
+            "diarias_hoje": k["diarias_hoje"],
+            "vagas_ofertadas": k["vagas_ofertadas"],
+            "eu_vou_total": k["eu_vou_total"],
+            "aguardando": k["aguardando"],
+            "confirmados": k["confirmados"],
+            "nao_confirmados": k["nao_confirmados"],
+            "desistencias": k["desistencias"],
+            "diarias_concluidas": k["diarias_concluidas"],
+            "taxa_preenchimento": (round(100.0 * k["confirmados"]
+                                          / k["vagas_ofertadas"], 1)
+                                   if k["vagas_ofertadas"] else 0.0),
+            "taxa_confirmacao": (round(100.0 * k["confirmados"]
+                                        / k["eu_vou_total"], 1)
+                                 if k["eu_vou_total"] else 0.0),
+            "valor_confirmadas_centavos": k["valor_confirmadas_centavos"],
+            "valor_concluidas_centavos": k["valor_concluidas_centavos"],
+            "avaliacao_media": (round(k["avaliacao_media"], 2)
+                                if k["avaliacao_media"] is not None else None),
+            "avaliacoes_qtd": k["avaliacoes_qtd"],
+            "avaliacoes_ocultas": k["avaliacoes_ocultas"],
+        },
+        "periodo": {
+            "cad_empresas": k["cad_empresas"],
+            "cad_freelancers": k["cad_freelancers"],
+            "diarias": k["diarias_periodo"],
+            "eu_vou": k["eu_vou_periodo"],
+            "confirmados": k["confirmados_periodo"],
+            "variacoes": {
+                "cad_empresas": _variacao(k["cad_empresas"],
+                                          k["cad_empresas_ant"]),
+                "cad_freelancers": _variacao(k["cad_freelancers"],
+                                             k["cad_freelancers_ant"]),
+                "diarias": _variacao(k["diarias_periodo"],
+                                     k["diarias_periodo_ant"]),
+                "eu_vou": _variacao(k["eu_vou_periodo"],
+                                    k["eu_vou_periodo_ant"]),
+                "confirmados": _variacao(k["confirmados_periodo"],
+                                         k["confirmados_periodo_ant"]),
+            },
+        },
+        "funil": [
+            {"etapa": "Publicadas", "qtd": publicadas, "pct": pct(publicadas)},
+            {"etapa": "Com interessados", "qtd": k["funil_com_interessados"],
+             "pct": pct(k["funil_com_interessados"])},
+            {"etapa": "Preenchidas", "qtd": k["funil_preenchidas"],
+             "pct": pct(k["funil_preenchidas"])},
+            {"etapa": "Concluídas", "qtd": k["diarias_concluidas"],
+             "pct": pct(k["diarias_concluidas"])},
+        ],
+        "serie": serie,
+        "recortes": {
+            "categoria": [r for r in recortes if r["tipo"] == "categoria"],
+            "cidade": [r for r in recortes if r["tipo"] == "cidade"],
+        },
+        "rankings": {
+            "empresas": [r for r in rankings if r["tipo"] == "empresa"],
+            "freelancers": [r for r in rankings if r["tipo"] == "freelancer"],
+        },
+        "atividades": atividades,
+        "saude": {
+            "registros_principais": (
+                k["empresas"] + k["freelancers"] + publicadas
+                + k["eu_vou_total"] + k["avaliacoes_qtd"]
+                + k["avaliacoes_ocultas"] + k["notificacoes_total"]),
+            "notificacoes_total": k["notificacoes_total"],
+            "notificacoes_nao_lidas": k["notificacoes_nao_lidas"],
+            "push_assinaturas": k["push_assinaturas"],
+            "prioritarios_total": k["prioritarios_total"],
+            "prioritarios_vinculados": k["prioritarios_vinculados"],
+            "imagens_total": k["imagens_total"],
+            "categorias_ativas": k["categorias_ativas"],
+            "auditoria_total": k["auditoria_total"],
+        },
+    }

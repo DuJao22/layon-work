@@ -427,3 +427,333 @@ def bloco_notificacoes_telefone():
   <strong>Compartilhar</strong> → <strong>Adicionar à Tela de Início</strong>,
   abra o app instalado e ative as notificações por lá.</p>
 </section>"""
+
+
+# ---------------------------------------------------- dashboard do admin
+# Padrões 21st.dev reescritos em código próprio: Admin Dashboard Cards
+# #45805 (KPI cards), Stats cards #51328 (count-up + tendência),
+# Advanced Stats #19070 / Active Users Area Chart #29218 (área com
+# gradiente). Sem biblioteca: SVG gerado no servidor, JS só atualiza.
+
+def numero(n):
+    return f"{int(n or 0):,}".replace(",", ".")
+
+
+def percentual(v):
+    return f"{float(v or 0):.1f}".replace(".", ",") + "%"
+
+
+def mascarar_telefone(tel):
+    digitos = "".join(c for c in (tel or "") if c.isdigit())
+    if len(digitos) < 4:
+        return "não informado"
+    return f"(••) •••••-{digitos[-4:]}"
+
+
+def _variacao_html(variacao, periodo):
+    if variacao is None:
+        return '<span class="dash-var neutra">novo no período</span>'
+    sinal = "▲" if variacao > 0 else ("▼" if variacao < 0 else "•")
+    classe = "sobe" if variacao > 0 else ("desce" if variacao < 0 else "neutra")
+    texto = f"{abs(variacao):.1f}".replace(".", ",")
+    return (f'<span class="dash-var {classe}">{sinal} {texto}% '
+            f'vs. {periodo} dias anteriores</span>')
+
+
+def _kpi(chave, rotulo, valor, formato="inteiro", detalhe="", variacao=None,
+         periodo=30, destaque=False):
+    if formato == "moeda":
+        exibido = dinheiro(valor)
+    elif formato == "percentual":
+        exibido = percentual(valor)
+    elif formato == "nota":
+        exibido = ("—" if valor is None
+                   else f"{float(valor):.2f}".replace(".", ",") + " ★")
+    else:
+        exibido = numero(valor)
+    bruto = "" if valor is None else valor
+    var = _variacao_html(variacao, periodo) if variacao is not None \
+        or detalhe == "__variacao__" else ""
+    det = "" if detalhe == "__variacao__" else detalhe
+    return f"""<article class="dash-kpi{' destaque' if destaque else ''}">
+      <span class="dash-kpi-rotulo">{esc(rotulo)}</span>
+      <strong class="dash-kpi-valor" data-kpi="{chave}"
+        data-formato="{formato}" data-valor="{bruto}">{esc(exibido)}</strong>
+      {f'<span class="dash-kpi-detalhe" data-kpi-detalhe="{chave}">{esc(det)}</span>' if det else ''}
+      {var}
+    </article>"""
+
+
+def _pontos_serie(serie, metrica, largura=640, altura=220, margem=14):
+    valores = []
+    for dia in serie:
+        if metrica == "cadastros":
+            valores.append(dia["empresas"] + dia["freelancers"])
+        else:
+            valores.append(dia.get(metrica, 0))
+    maximo = max(valores) if valores else 0
+    teto = maximo if maximo > 0 else 1
+    passo = (largura - 2 * margem) / max(1, len(valores) - 1)
+    pontos = []
+    for i, v in enumerate(valores):
+        x = margem + i * passo
+        y = altura - margem - (v / teto) * (altura - 2 * margem)
+        pontos.append((round(x, 1), round(y, 1)))
+    return pontos, maximo
+
+
+def _grafico_area(serie, metrica="cadastros"):
+    pontos, maximo = _pontos_serie(serie, metrica)
+    linha = "M" + " L".join(f"{x},{y}" for x, y in pontos)
+    area = linha + f" L{pontos[-1][0]},206 L{pontos[0][0]},206 Z"
+    circulos = "".join(
+        f'<circle cx="{x}" cy="{y}" r="3" class="dash-ponto"/>'
+        for x, y in pontos)
+    primeiro = data_br(serie[0]["dia"]) if serie else ""
+    ultimo = data_br(serie[-1]["dia"]) if serie else ""
+    return f"""<svg class="dash-grafico" viewBox="0 0 640 220" role="img"
+      aria-label="Gráfico dos últimos {len(serie)} dias" data-dash-grafico>
+      <defs><linearGradient id="dash-grad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#f59e0b" stop-opacity=".55"/>
+        <stop offset="100%" stop-color="#4338ca" stop-opacity=".05"/>
+      </linearGradient></defs>
+      <path d="{area}" fill="url(#dash-grad)" data-dash-area/>
+      <path d="{linha}" fill="none" class="dash-linha" data-dash-linha/>
+      <g data-dash-pontos>{circulos}</g>
+      <text x="14" y="218" class="dash-eixo">{esc(primeiro)}</text>
+      <text x="626" y="218" text-anchor="end" class="dash-eixo">{esc(ultimo)}</text>
+      <text x="14" y="16" class="dash-eixo" data-dash-max>máx. {maximo}/dia</text>
+    </svg>"""
+
+
+def _barras(itens, rotulo_vazio):
+    if not itens:
+        return f'<p class="vazio">{esc(rotulo_vazio)}</p>'
+    teto = max(i["diarias"] for i in itens) or 1
+    linhas = ""
+    for i in itens:
+        largura = round(100 * i["diarias"] / teto, 1)
+        linhas += f"""<div class="dash-barra-linha">
+          <span class="dash-barra-rotulo">{esc(i['rotulo'])}</span>
+          <span class="dash-barra-trilho"><i style="width:{largura}%"></i></span>
+          <strong>{numero(i['diarias'])}</strong>
+          <span class="meta">{numero(i['vagas'])} vaga(s)</span>
+        </div>"""
+    return linhas
+
+
+def _ranking(itens, tipo):
+    if not itens:
+        return '<p class="vazio">Nada por aqui ainda.</p>'
+    linhas = ""
+    for pos, i in enumerate(itens, 1):
+        media = i.get("avaliacao_media")
+        nota = (f" · {float(media):.2f}".replace(".", ",") + " ★"
+                if media is not None else "")
+        detalhe = (f"{numero(i['diarias'])} diária(s) · "
+                   f"{numero(i['confirmados'])} confirmado(s) · "
+                   f"{dinheiro(i['valor_centavos'])}{nota}")
+        linhas += f"""<div class="dash-ranking-linha">
+          <span class="dash-pos">{pos}</span>
+          <span class="dash-ranking-nome">{esc(i['nome'])}
+            <small>{esc(detalhe)}</small></span>
+        </div>"""
+    return linhas
+
+
+_ICONES_ATIVIDADE = {"cadastro": "👋", "diaria": "📋", "eu_vou": "🙋",
+                     "confirmacao": "✅", "avaliacao": "⭐"}
+
+
+def dashboard_admin(dados, saude_extra, secoes_gestao):
+    """HTML completo de /admin: dashboard dinâmica + gestão em abas."""
+    import json as _json
+    k = dados["kpis"]
+    periodo = dados["periodo_dias"]
+    per = dados["periodo"]
+    var = per["variacoes"]
+    saude = dict(dados["saude"])
+    saude.update(saude_extra)
+
+    def periodo_link(dias):
+        ativo = " ativo" if periodo == dias else ""
+        return (f'<a class="dash-periodo{ativo}" '
+                f'href="/admin?periodo={dias}">{dias} dias</a>')
+
+    kpis = "".join([
+        _kpi("online_total", "Online agora", k["online_total"],
+             detalhe=(f"{k['online_empresas']} empresa(s) · "
+                      f"{k['online_freelancers']} freelancer(s) · "
+                      f"{k['online_admin']} admin"),
+             destaque=True),
+        _kpi("empresas", "Empresas cadastradas", k["empresas"],
+             detalhe="__variacao__", variacao=var["cad_empresas"],
+             periodo=periodo),
+        _kpi("freelancers", "Freelancers cadastrados", k["freelancers"],
+             detalhe="__variacao__", variacao=var["cad_freelancers"],
+             periodo=periodo),
+        _kpi("diarias_abertas", "Diárias abertas agora", k["diarias_abertas"],
+             detalhe=f"{numero(k['diarias_total'])} publicadas no total · "
+                     f"{numero(k['diarias_hoje'])} hoje"),
+        _kpi("vagas_ofertadas", "Vagas ofertadas", k["vagas_ofertadas"],
+             detalhe="em diárias não canceladas"),
+        _kpi("eu_vou_total", "EU VOU recebidos", k["eu_vou_total"],
+             detalhe=f"{numero(k['aguardando'])} aguardando confirmação"),
+        _kpi("confirmados", "Mão de obra conseguida", k["confirmados"],
+             detalhe="__variacao__", variacao=var["confirmados"],
+             periodo=periodo, destaque=True),
+        _kpi("diarias_concluidas", "Diárias concluídas",
+             k["diarias_concluidas"], detalhe="com confirmado e término passado"),
+        _kpi("taxa_preenchimento", "Taxa de preenchimento",
+             k["taxa_preenchimento"], formato="percentual",
+             detalhe=f"confirmação de {percentual(k['taxa_confirmacao'])} "
+                     "dos EU VOU"),
+        _kpi("valor_confirmadas_centavos", "Valor das confirmadas",
+             k["valor_confirmadas_centavos"], formato="moeda",
+             detalhe="diária × confirmados (informativo)"),
+        _kpi("valor_concluidas_centavos", "Valor das concluídas",
+             k["valor_concluidas_centavos"], formato="moeda",
+             detalhe="mão de obra já entregue"),
+        _kpi("avaliacao_media", "Avaliação média", k["avaliacao_media"],
+             formato="nota",
+             detalhe=f"{numero(k['avaliacoes_qtd'])} avaliação(ões) visíveis"),
+    ])
+
+    funil = ""
+    for idx, etapa in enumerate(dados["funil"]):
+        funil += f"""<div class="dash-funil-linha">
+          <span class="dash-barra-rotulo">{esc(etapa['etapa'])}</span>
+          <span class="dash-barra-trilho funil"><i data-funil-barra="{idx}"
+            style="width:{etapa['pct']}%"></i></span>
+          <strong data-funil-qtd="{idx}">{numero(etapa['qtd'])}</strong>
+          <span class="meta" data-funil-pct="{idx}">{percentual(etapa['pct'])}</span>
+        </div>"""
+
+    atividades = ""
+    for a in dados["atividades"]:
+        icone = _ICONES_ATIVIDADE.get(a["tipo"], "•")
+        atividades += f"""<li class="dash-atividade">
+          <span class="dash-atividade-icone">{icone}</span>
+          <span class="dash-atividade-texto">{esc(a['titulo'])}
+            {f"<small>{esc(a['detalhe'])}</small>" if a.get('detalhe') else ''}
+          </span>
+          <time>{esc(dt_br(a['quando']))}</time>
+        </li>"""
+    atividades = atividades or '<p class="vazio">Nenhuma atividade ainda.</p>'
+
+    def saude_item(chave, rotulo, valor, formato="inteiro"):
+        exibido = numero(valor) if formato == "inteiro" else str(valor)
+        return (f'<div class="dash-saude-item"><span>{esc(rotulo)}</span>'
+                f'<strong data-saude="{chave}">{esc(exibido)}</strong></div>')
+
+    saude_html = "".join([
+        saude_item("banco", "Banco de dados", saude.get("banco", "—"), "texto"),
+        saude_item("configurado", "Configurado",
+                   "sim" if saude.get("configurado") else "não", "texto"),
+        saude_item("uptime", "Processo no ar há", saude.get("uptime", "—"),
+                   "texto"),
+        saude_item("registros_principais", "Registros principais",
+                   saude["registros_principais"]),
+        saude_item("sessoes_validas", "Sessões válidas", k["sessoes_validas"]),
+        saude_item("notificacoes_total", "Notificações enviadas",
+                   saude["notificacoes_total"]),
+        saude_item("notificacoes_nao_lidas", "Notificações não lidas",
+                   saude["notificacoes_nao_lidas"]),
+        saude_item("push_assinaturas", "Aparelhos com push ativo",
+                   saude["push_assinaturas"]),
+        saude_item("prioritarios_total", "Prioritários cadastrados",
+                   saude["prioritarios_total"]),
+        saude_item("imagens_total", "Logos/fotos no banco",
+                   saude["imagens_total"]),
+        saude_item("categorias_ativas", "Categorias ativas",
+                   saude["categorias_ativas"]),
+        saude_item("auditoria_total", "Eventos de auditoria",
+                   saude["auditoria_total"]),
+        saude_item("bloqueados", "Contas bloqueadas", k["bloqueados"]),
+        saude_item("avaliacoes_ocultas", "Avaliações ocultas",
+                   k["avaliacoes_ocultas"]),
+    ])
+
+    dados_json = _json.dumps(
+        {"serie": dados["serie"], "periodo_dias": periodo},
+        ensure_ascii=False).replace("</", "<\\/")
+
+    return f"""
+<section class="dash" data-dashboard data-periodo="{periodo}">
+  <div class="dash-topo">
+    <div>
+      <h1>Administração geral</h1>
+      <p class="meta">Como anda o Layon Work, em números reais do banco.
+      Online = atividade nos últimos {dados['janela_online_min']} minutos.
+      Atualiza sozinho a cada 30s ·
+      <span data-dash-atualizado>atualizado às {esc(hora(dados['gerado_em']))}</span></p>
+    </div>
+    <div class="dash-periodos">{periodo_link(14)}{periodo_link(30)}</div>
+  </div>
+
+  <div class="dash-kpis">{kpis}</div>
+
+  <article class="cartao dash-cartao">
+    <div class="dash-cartao-topo">
+      <h2>Movimento por dia</h2>
+      <div class="dash-metricas" role="tablist">
+        <button type="button" class="ativo" data-dash-metrica="cadastros">Cadastros</button>
+        <button type="button" data-dash-metrica="diarias">Diárias</button>
+        <button type="button" data-dash-metrica="eu_vou">EU VOU</button>
+        <button type="button" data-dash-metrica="confirmados">Confirmações</button>
+      </div>
+    </div>
+    {_grafico_area(dados['serie'])}
+    <p class="meta">Últimos {periodo} dias · no período:
+      {numero(per['cad_empresas'])} empresa(s) e
+      {numero(per['cad_freelancers'])} freelancer(s) novos,
+      {numero(per['diarias'])} diária(s), {numero(per['eu_vou'])} EU VOU,
+      {numero(per['confirmados'])} confirmação(ões).</p>
+  </article>
+
+  <article class="cartao dash-cartao">
+    <h2>Funil da operação</h2>
+    {funil}
+    <p class="meta">De cada diária publicada, quantas receberam
+    interessados, lotaram as vagas e foram concluídas.</p>
+  </article>
+
+  <div class="dash-grade">
+    <article class="cartao dash-cartao">
+      <h2>Diárias por categoria</h2>
+      {_barras(dados['recortes']['categoria'], 'Nenhuma diária ainda.')}
+    </article>
+    <article class="cartao dash-cartao">
+      <h2>Diárias por cidade</h2>
+      {_barras(dados['recortes']['cidade'], 'Nenhuma diária ainda.')}
+    </article>
+    <article class="cartao dash-cartao">
+      <h2>Empresas mais ativas</h2>
+      {_ranking(dados['rankings']['empresas'], 'empresa')}
+    </article>
+    <article class="cartao dash-cartao">
+      <h2>Freelancers mais confirmados</h2>
+      {_ranking(dados['rankings']['freelancers'], 'freelancer')}
+    </article>
+  </div>
+
+  <article class="cartao dash-cartao">
+    <h2>Últimas atividades</h2>
+    <ul class="dash-atividades">{atividades}</ul>
+  </article>
+
+  <article class="cartao dash-cartao">
+    <h2>Saúde do sistema</h2>
+    <div class="dash-saude">{saude_html}</div>
+  </article>
+
+  <script type="application/json" id="dash-dados">{dados_json}</script>
+</section>
+
+<nav class="dash-abas" aria-label="Gestão">
+  <button type="button" class="ativo" data-dash-aba="usuarios">Usuários</button>
+  <button type="button" data-dash-aba="diarias">Diárias recentes</button>
+  <button type="button" data-dash-aba="avaliacoes">Avaliações</button>
+  <button type="button" data-dash-aba="categorias">Categorias</button>
+</nav>
+{secoes_gestao}"""
