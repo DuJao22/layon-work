@@ -39,6 +39,7 @@ tests/
   test_intro_logo.py      intro de marca com a logo, hero intacto, leve
   test_prazo_pagamento.py prazo obrigatório, card/filtro, contagem, avisos
   test_historico.py       histórico por dia, completo, isolamento, admin
+  test_quem_vai.py        quem vai: confirmados x pedidos, hoje/amanhã
 tools/
   gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
@@ -243,6 +244,18 @@ Decisões que importam:
   qualquer usuário em `/admin/usuarios/<id>/historico` (link na lista de
   usuários da dashboard). Consultas agregadas com limite de 200 itens,
   privacidade por dono/contexto, HEAD sem efeito.
+- **Quem vai** (pedido de João em 2026-12-21): no detalhe da diária, a
+  seção **👥 Quem vai** separa **✅ Confirmados — vão trabalhar** (foto,
+  nome, avaliação, presenças/faltas, telefone + link de WhatsApp, EU VOU
+  e horário da confirmação) de **🙋 Pediram pra ir — aguardando você
+  confirmar** (quando clicou EU VOU, bloqueio por faltas se houver,
+  botões Confirmar/Recusar) e de desistências/recusados, com contadores
+  no topo (vagas · confirmados · pedidos · vagas faltando). Card da
+  diária tem badge de pedidos aguardando e botão **👥 Quem vai (Y/Z)**;
+  o painel tem atalho e a tela `/empresa/quem-vai` junta as diárias de
+  **hoje e amanhã** (1 consulta). Telefone/foto só para a empresa dona
+  após o EU VOU. Não confundir: "quem vai" é antes; a **lista de
+  presença (fechamento — foi/não foi)** é depois do início.
 - **Carregamento rápido**: estáticos minificados e pré-comprimidos em
   memória na subida, URL versionada por hash com cache imutável de 1 ano +
   ETag/304, gzip de HTML/CSS/JS/JSON, keep-alive, preload do CSS, JS com
