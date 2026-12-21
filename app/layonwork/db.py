@@ -294,6 +294,41 @@ SCHEMA = [
         lida INTEGER NOT NULL DEFAULT 0,
         criado_em TEXT NOT NULL
     )""",
+    # Avaliações dos dois lados (empresa <-> freelancer), uma por diária
+    # por lado, só de quem foi confirmado e após o término. Oculta pelo
+    # admin sai das médias/listagens mas fica registrada (moderação).
+    """CREATE TABLE IF NOT EXISTS avaliacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        diaria_id INTEGER NOT NULL REFERENCES diarias(id),
+        avaliador_id INTEGER NOT NULL REFERENCES usuarios(id),
+        avaliado_id INTEGER NOT NULL REFERENCES usuarios(id),
+        estrelas INTEGER NOT NULL CHECK (estrelas BETWEEN 1 AND 5),
+        comentario TEXT NOT NULL DEFAULT '',
+        oculta INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL,
+        UNIQUE (diaria_id, avaliador_id)
+    )""",
+    # Assinaturas de Web Push (PWA) por usuário/dispositivo. Endpoint e
+    # chaves são dados do aparelho: nunca vão para log, página ou auditoria.
+    """CREATE TABLE IF NOT EXISTS push_assinaturas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+        endpoint TEXT NOT NULL UNIQUE,
+        p256dh TEXT NOT NULL DEFAULT '',
+        auth TEXT NOT NULL DEFAULT '',
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL
+    )""",
+    # Configuração interna do sistema (ex.: par de chaves VAPID do push,
+    # gerado pelo próprio sistema e persistido aqui — o admin não precisa
+    # gerar nem colar chave nenhuma). Valor pode conter segredo: nunca
+    # expor em página, health, log ou auditoria.
+    """CREATE TABLE IF NOT EXISTS configuracao_sistema (
+        chave TEXT PRIMARY KEY,
+        valor TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS auditoria (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ator TEXT NOT NULL,
@@ -306,6 +341,12 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_interesses_freelancer ON interesses(freelancer_id)",
     "CREATE INDEX IF NOT EXISTS idx_notificacoes_usuario ON notificacoes(usuario_id, lida)",
     "CREATE INDEX IF NOT EXISTS idx_prioritarios_freelancer ON prioritarios(freelancer_id)",
+    "CREATE INDEX IF NOT EXISTS idx_diarias_status_inicio ON diarias(status, inicio)",
+    "CREATE INDEX IF NOT EXISTS idx_interesses_diaria_status ON interesses(diaria_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_notificacoes_nao_lidas ON notificacoes(usuario_id, lida, id)",
+    "CREATE INDEX IF NOT EXISTS idx_avaliacoes_avaliado ON avaliacoes(avaliado_id, oculta)",
+    "CREATE INDEX IF NOT EXISTS idx_avaliacoes_diaria ON avaliacoes(diaria_id)",
+    "CREATE INDEX IF NOT EXISTS idx_push_usuario ON push_assinaturas(usuario_id)",
 ]
 
 CATEGORIAS_INICIAIS = [
@@ -325,5 +366,7 @@ def inicializar(db):
         db.execute("ALTER TABLE usuarios ADD COLUMN cpf TEXT")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_cpf "
                "ON usuarios(cpf)")
-    for nome in CATEGORIAS_INICIAIS:
-        db.execute("INSERT OR IGNORE INTO categorias (nome) VALUES (?)", (nome,))
+    # Um INSERT só (antes eram 9 roundtrips ao Turso a cada subida).
+    valores = ",".join("(?) " for _ in CATEGORIAS_INICIAIS).replace(" ", "")
+    db.execute(f"INSERT OR IGNORE INTO categorias (nome) VALUES {valores}",
+               tuple(CATEGORIAS_INICIAIS))

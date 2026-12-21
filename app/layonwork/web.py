@@ -4,7 +4,9 @@ Sessão por cookie HttpOnly; CSRF por token derivado da sessão em todo POST
 autenticado. Páginas protegidas por papel (empresa/freelancer/admin).
 """
 import base64
+import gzip
 import hashlib
+import re as _re
 import hmac
 import json
 import os
@@ -15,10 +17,55 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from . import domain as dom
+from . import push as push_mod
+from . import pwa
 from . import templates as tpl
 from .db import abrir_banco, inicializar
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+def _minificar_css(texto):
+    texto = _re.sub(r"/\*.*?\*/", "", texto, flags=_re.S)
+    texto = _re.sub(r"\s+", " ", texto)
+    texto = _re.sub(r"\s*([{}:;,>])\s*", r"\1", texto)
+    return texto.replace(";}", "}").strip()
+
+
+def _minificar_js(texto):
+    # Conservador: remove comentários de linha inteira e espaços no fim.
+    linhas = [l.rstrip() for l in texto.splitlines()
+              if not l.strip().startswith("//")]
+    return "\n".join(l for l in linhas if l.strip())
+
+
+def _carregar_estaticos():
+    """CSS/JS em memória, minificados e já com gzip + ETag calculados.
+
+    Servir estático vira só devolver bytes prontos — zero leitura de disco
+    e zero compressão por requisição. A versão (hash) vai na URL e o
+    cache é imutável: o navegador baixa uma vez e nunca mais, até mudar.
+    """
+    ativos = {}
+    for nome, tipo in (("style.css", "text/css"),
+                       ("app.js", "application/javascript")):
+        with open(os.path.join(STATIC_DIR, nome), encoding="utf-8") as f:
+            texto = f.read()
+        minificado = (_minificar_css(texto) if nome.endswith(".css")
+                      else _minificar_js(texto)).encode()
+        ativos[nome] = {
+            "tipo": tipo + "; charset=utf-8",
+            "corpo": minificado,
+            "gzip": gzip.compress(minificado, 9),
+            "etag": '"' + hashlib.sha256(minificado).hexdigest()[:24] + '"',
+        }
+    versao = hashlib.sha256(
+        b"".join(a["corpo"] for a in ativos.values())).hexdigest()[:12]
+    tpl.ASSET_VERSAO = versao
+    return ativos, versao
+
+
+ESTATICOS, ASSET_VERSAO = _carregar_estaticos()
 
 
 def _csrf(token_sessao):
@@ -32,13 +79,27 @@ class App:
             db, configurado = abrir_banco()
         self.db = db
         self.configurado = bool(configurado)
+        self._categorias_cache = (0, [])
         inicializar(db)
+
+    def categorias(self):
+        """Categorias mudam raramente: cache de 60s evita roundtrip."""
+        import time as _time
+        quando, valor = self._categorias_cache
+        if _time.time() - quando > 60:
+            valor = dom.categorias_ativas(self.db)
+            self._categorias_cache = (_time.time(), valor)
+        return valor
 
     # ---------------------------------------------------------- utilidades
     def pagina(self, ctx, titulo, corpo, status=200):
-        nao_lidas = dom.nao_lidas(self.db, ctx["usuario"]["id"]) if ctx["usuario"] else 0
+        nao_lidas = ctx["usuario"].get("avisos_nao_lidos", 0) if ctx["usuario"] else 0
         html = tpl.layout(titulo, corpo, ctx["usuario"], ctx["papel"], nao_lidas,
                           aviso=ctx.get("aviso"), erro=ctx.get("erro"))
+        if ctx["usuario"]:
+            html = html.replace("</head>",
+                                f'<meta name="csrf" content="{_csrf(ctx["token"])}">'
+                                "</head>", 1)
         return status, "text/html; charset=utf-8", html.encode(), []
 
     def redirecionar(self, destino, cookie=None):
@@ -65,7 +126,8 @@ class App:
             raise dom.Erro("sessão expirada — recarregue a página e tente de novo")
 
     # -------------------------------------------------------------- rotas
-    def tratar(self, metodo, caminho, query, form, cookies, arquivos=None):
+    def tratar(self, metodo, caminho, query, form, cookies, arquivos=None,
+               cabecalhos=None):
         token = cookies.get("sessao", "")
         usuario, papel = dom.sessao_usuario(self.db, token)
         # HEAD (ex.: UptimeRobot) despacha como o GET correspondente, mas
@@ -75,6 +137,7 @@ class App:
         ctx = {"usuario": usuario, "papel": papel, "token": token,
                "arquivos": arquivos or {},
                "somente_leitura": metodo == "HEAD",
+               "cabecalhos": cabecalhos or {},
                "aviso": query.get("aviso", [None])[0]}
         try:
             return self._despachar("GET" if metodo == "HEAD" else metodo,
@@ -122,13 +185,82 @@ class App:
                 status = 503
             return status, "application/json", json.dumps(corpo).encode(), []
         if caminho.startswith("/static/"):
-            nome = os.path.basename(caminho)
-            arquivo = os.path.join(STATIC_DIR, nome)
-            if os.path.isfile(arquivo):
-                tipo = "text/css" if nome.endswith(".css") else "application/javascript"
-                with open(arquivo, "rb") as f:
-                    return 200, tipo + "; charset=utf-8", f.read(), []
+            ativo = ESTATICOS.get(os.path.basename(caminho))
+            if not ativo:
+                return 404, "text/plain", b"nao encontrado", []
+            if ctx["cabecalhos"].get("if-none-match") == ativo["etag"]:
+                return 304, ativo["tipo"], b"", [("ETag", ativo["etag"])]
+            # URL versionada (?v=hash) é imutável: cache de 1 ano.
+            cache = ("public, max-age=31536000, immutable"
+                     if query.get("v", [""])[0] == ASSET_VERSAO
+                     else "public, max-age=3600")
+            return 200, ativo["tipo"], ativo["corpo"], [
+                ("ETag", ativo["etag"]), ("Cache-Control", cache)]
+
+        # PWA: manifest, service worker, ícones e tela offline
+        if caminho == "/manifest.webmanifest":
+            return 200, "application/manifest+json; charset=utf-8", \
+                pwa.manifest_json(), [("Cache-Control", "public, max-age=86400")]
+        if caminho == "/sw.js":
+            return 200, "application/javascript; charset=utf-8", \
+                pwa.service_worker(ASSET_VERSAO), \
+                [("Cache-Control", "no-cache"),
+                 ("Service-Worker-Allowed", "/")]
+        if caminho == "/offline":
+            return 200, "text/html; charset=utf-8", \
+                pwa.OFFLINE_HTML.encode(), [("Cache-Control", "public, max-age=86400")]
+        m = re.match(r"^/icones/([a-z0-9-]+\.png)$", caminho)
+        if m:
+            dados = pwa.icone(m.group(1))
+            if dados:
+                etag = '"' + hashlib.sha256(dados).hexdigest()[:24] + '"'
+                if ctx["cabecalhos"].get("if-none-match") == etag:
+                    return 304, "image/png", b"", [("ETag", etag)]
+                return 200, "image/png", dados, [
+                    ("ETag", etag),
+                    ("Cache-Control", "public, max-age=31536000, immutable")]
             return 404, "text/plain", b"nao encontrado", []
+
+        # API leve de avisos (sino por polling + service worker do push)
+        if caminho == "/api/avisos/contador":
+            if not ctx["usuario"]:
+                return 401, "application/json", b'{"nao_lidas":0}', []
+            return 200, "application/json", json.dumps(
+                {"nao_lidas": dom.nao_lidas(db, ctx["usuario"]["id"])}
+            ).encode(), [("Cache-Control", "no-store")]
+        if caminho == "/api/avisos/ultimo":
+            if not ctx["usuario"]:
+                return 401, "application/json", b"{}", []
+            avisos = dom.notificacoes_do_usuario(db, ctx["usuario"]["id"], 1)
+            if not avisos:
+                return 200, "application/json", b"{}", \
+                    [("Cache-Control", "no-store")]
+            a = avisos[0]
+            return 200, "application/json", json.dumps(
+                {"titulo": a["titulo"], "mensagem": a["mensagem"],
+                 "url": "/notificacoes"}).encode(), \
+                [("Cache-Control", "no-store")]
+
+        # Web Push: chave pública e assinatura do aparelho (salva no banco)
+        if caminho == "/api/push/chave-publica":
+            return 200, "application/json", json.dumps(
+                {"chave_publica": push_mod.chave_publica(db=db),
+                 "configurado": push_mod.configurado(db=db)}).encode(), \
+                [("Cache-Control", "no-store")]
+        if caminho in ("/api/push/assinar", "/api/push/desassinar") \
+                and metodo == "POST":
+            if not ctx["usuario"]:
+                return 401, "application/json", b'{"ok":false}', []
+            self.conferir_csrf(ctx, form)
+            if caminho.endswith("desassinar"):
+                dom.remover_assinatura_push(db, ctx["usuario"]["id"],
+                                            form.get("endpoint", ""))
+            else:
+                dom.salvar_assinatura_push(
+                    db, ctx["usuario"]["id"], form.get("endpoint", ""),
+                    form.get("p256dh", ""), form.get("auth", ""))
+            return 200, "application/json", b'{"ok":true}', \
+                [("Cache-Control", "no-store")]
 
         m = re.match(r"^/midia/(logo|foto)/(\d+)$", caminho)
         if m and metodo == "GET":
@@ -149,6 +281,9 @@ class App:
             etag = '"' + hashlib.sha256(dados).hexdigest()[:24] + '"'
             cache = ("public" if tipo_midia == "logo" else "private") \
                 + ", max-age=86400"
+            if ctx["cabecalhos"].get("if-none-match") == etag:
+                return 304, mime, b"", [("ETag", etag),
+                                        ("Cache-Control", cache)]
             return 200, mime, dados, [("ETag", etag),
                                       ("Cache-Control", cache),
                                       ("X-Content-Type-Options", "nosniff")]
@@ -224,7 +359,7 @@ class App:
         # freelancer
         if caminho in ("/freelancer", "/diarias", "/minhas-diarias", "/perfil",
                        "/perfil/foto", "/perfil/foto/remover") \
-                or re.match(r"^/diarias/\d+/(eu-vou|desistir)$", caminho):
+                or re.match(r"^/diarias/\d+/(eu-vou|desistir|avaliar)$", caminho):
             self.exigir(ctx, "freelancer")
             return self._freelancer(metodo, caminho, query, form, ctx)
 
@@ -290,7 +425,7 @@ class App:
             if metodo == "GET":
                 return self.pagina(ctx, "Publicar diária",
                                    tpl.form_diaria("/empresa/diarias/nova",
-                                                   dom.categorias_ativas(db), token_csrf))
+                                                   self.categorias(), token_csrf))
             self.conferir_csrf(ctx, form)
             diaria = dom.publicar_diaria(db, empresa["id"], form)
             return self.redirecionar(f"/empresa/diarias/{diaria['id']}?aviso=Diária+publicada")
@@ -315,16 +450,32 @@ class App:
                         {tpl.csrf(token_csrf)}<input type="hidden" name="interesse_id" value="{i['id']}">
                         <button class="btn btn-mini btn-claro" type="submit">Não confirmar</button></form>"""
                     selo = ' <span class="badge destaque">prioritário</span>' if i["prioritario"] else ""
+                    avaliar = ""
+                    if i["status"] == "confirmado":
+                        if dom.avaliacao_liberada(diaria):
+                            minha = next((a for a in dom.avaliacoes_da_diaria(db, diaria_id)
+                                          if a["avaliador_id"] == empresa["id"]
+                                          and a["avaliado_id"] == i["freelancer_id"]), None)
+                            avaliar = tpl.form_avaliacao(
+                                f"/empresa/diarias/{diaria_id}/avaliar/{i['freelancer_id']}",
+                                token_csrf,
+                                f"Avaliar {i['freelancer_nome'].split()[0]}",
+                                minha["estrelas"] if minha else None,
+                                minha["comentario"] if minha else "")
+                        else:
+                            avaliar = ('<p class="meta">A avaliação libera depois do '
+                                       'término da diária.</p>')
                     linhas += f"""<article class="cartao pessoa">
                       <h3 class="com-avatar">{tpl.avatar(i['freelancer_nome'],
                           i['freelancer_id'], "foto",
                           i.get("freelancer_tem_foto"),
                           i.get("freelancer_foto_em"))}
                       {esc(i['freelancer_nome'])}{selo}</h3>
-                      <p class="meta">{esc(i['freelancer_telefone'])} · {esc(i['freelancer_cidade'])} ·
+                      <p class="meta">{tpl.reputacao(i.get('freelancer_reputacao_media'), i.get('freelancer_reputacao_qtd'))} ·
+                      {esc(i['freelancer_telefone'])} · {esc(i['freelancer_cidade'])} ·
                       EU VOU em {tpl.dt_br(i['criado_em'])}</p>
                       <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(i['status'], i['status'])}</span></p>
-                      {botoes}</article>"""
+                      {botoes}{avaliar}</article>"""
                 pausar = (f'<form method="post" class="inline" action="/empresa/diarias/{diaria_id}/'
                           f'{"retomar" if diaria["status"] == "pausada" else "pausar"}">'
                           f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">'
@@ -348,7 +499,7 @@ class App:
                 diaria = dom.diaria_da_empresa(db, empresa["id"], diaria_id)
                 return self.pagina(ctx, "Editar diária",
                                    tpl.form_diaria(f"/empresa/diarias/{diaria_id}/editar",
-                                                   dom.categorias_ativas(db), token_csrf,
+                                                   self.categorias(), token_csrf,
                                                    diaria, titulo="Editar diária"))
             if metodo == "POST":
                 self.conferir_csrf(ctx, form)
@@ -366,6 +517,15 @@ class App:
                 if acao in ("pausar", "retomar"):
                     dom.pausar_diaria(db, empresa["id"], diaria_id, acao == "pausar")
                     return self.redirecionar(f"/empresa/diarias/{diaria_id}")
+        m = re.match(r"^/empresa/diarias/(\d+)/avaliar/(\d+)$", caminho)
+        if m and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            diaria_id, freelancer_id = int(m.group(1)), int(m.group(2))
+            dom.avaliar_freelancer(db, empresa, diaria_id, freelancer_id,
+                                   form.get("estrelas"), form.get("comentario", ""))
+            push_mod.enviar_async(db, freelancer_id)
+            return self.redirecionar(
+                f"/empresa/diarias/{diaria_id}?aviso=Avaliação+salva")
         m = re.match(r"^/empresa/diarias/(\d+)/(confirmar|nao-confirmar)$", caminho)
         if m and metodo == "POST":
             self.conferir_csrf(ctx, form)
@@ -377,6 +537,10 @@ class App:
             else:
                 dom.nao_confirmar(db, empresa["id"], diaria_id, interesse_id)
                 aviso = "Interesse+não+confirmado"
+            interesse = db.query("SELECT freelancer_id FROM interesses WHERE id = ?",
+                                 (interesse_id,))
+            if interesse:
+                push_mod.enviar_async(db, interesse[0]["freelancer_id"])
             return self.redirecionar(f"/empresa/diarias/{diaria_id}?aviso={aviso}")
         if caminho == "/empresa/prioritarios":
             if metodo == "POST":
@@ -422,6 +586,7 @@ class App:
                     "/empresa/configuracoes?aviso=Dados+da+empresa+atualizados")
             corpo = f"""
             <h1>Minha empresa</h1>
+            <p>{tpl.reputacao(empresa.get('reputacao_media'), empresa.get('reputacao_qtd'))}</p>
             {tpl.form_imagem("/empresa/logo", "/empresa/logo/remover",
                              token_csrf, "Logo da empresa", empresa, "logo")}
             <form method="post" action="/empresa/configuracoes" class="cartao form">
@@ -431,7 +596,10 @@ class App:
               <p class="meta">Telefone (login): {esc(empresa['telefone'])} ·
               CPF do responsável: {esc(dom.mascarar_cpf(empresa.get('cpf')))}</p>
               <button class="btn" type="submit">Salvar dados</button>
-            </form>"""
+            </form>
+            {tpl.bloco_notificacoes_telefone()}
+            <h2>Avaliações recebidas</h2>
+            {tpl.lista_avaliacoes(dom.avaliacoes_recebidas(db, empresa["id"]))}"""
             return self.pagina(ctx, "Minha empresa", corpo)
         if caminho == "/empresa/logo" and metodo == "POST":
             self.conferir_csrf(ctx, form)
@@ -493,7 +661,7 @@ class App:
             disponiveis = dom.diarias_disponiveis(
                 db, freelancer["id"], filtros,
                 gerar_avisos=not ctx["somente_leitura"])
-            categorias = [""] + dom.categorias_ativas(db)
+            categorias = [""] + self.categorias()
             corpo = f"""
             <h1>Encontrar diárias</h1>
             <form method="get" action="/diarias" class="cartao form filtros">
@@ -509,12 +677,22 @@ class App:
             {''.join(tpl.card_diaria_freelancer(d, token_csrf) for d in disponiveis)
              or '<p class="vazio">Nenhuma diária aberta com esses filtros agora.</p>'}"""
             return self.pagina(ctx, "Encontrar diárias", corpo)
-        m = re.match(r"^/diarias/(\d+)/(eu-vou|desistir)$", caminho)
+        m = re.match(r"^/diarias/(\d+)/(eu-vou|desistir|avaliar)$", caminho)
         if m and metodo == "POST":
             self.conferir_csrf(ctx, form)
             diaria_id = int(m.group(1))
+            if m.group(2) == "avaliar":
+                dom.avaliar(db, freelancer, diaria_id, form.get("estrelas"),
+                            form.get("comentario", ""))
+                diaria = dom.buscar_diaria(db, diaria_id)
+                if diaria:
+                    push_mod.enviar_async(db, diaria["empresa_id"])
+                return self.redirecionar("/minhas-diarias?aviso=Avaliação+salva")
             if m.group(2) == "eu-vou":
                 dom.eu_vou(db, freelancer["id"], diaria_id)
+                diaria = dom.buscar_diaria(db, diaria_id)
+                if diaria:  # novo freelancer interessado: acorda a empresa
+                    push_mod.enviar_async(db, diaria["empresa_id"])
                 return self.redirecionar("/minhas-diarias?aviso=EU+VOU+registrado+—+aguardando+a+empresa+confirmar")
             dom.desistir(db, freelancer["id"], diaria_id)
             return self.redirecionar("/minhas-diarias?aviso=Desistência+registrada")
@@ -530,6 +708,17 @@ class App:
                     if com_desistir:
                         desistir = (f'<form method="post" class="inline" action="/diarias/{d["id"]}/desistir">'
                                     f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">Desistir</button></form>')
+                    avaliar = ""
+                    if d["meu_status"] == "confirmado":
+                        if dom.avaliacao_liberada(d):
+                            avaliar = tpl.form_avaliacao(
+                                f"/diarias/{d['id']}/avaliar", token_csrf,
+                                f"Avaliar {d['empresa_nome']}",
+                                d.get("minha_avaliacao"),
+                                d.get("meu_comentario") or "")
+                        else:
+                            avaliar = ('<p class="meta">A avaliação libera depois '
+                                       'do término da diária.</p>')
                     cards += f"""<article class="cartao diaria">
                       <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
                       <span class="valor">{tpl.dinheiro(d['valor_centavos'])}</span></div>
@@ -537,11 +726,12 @@ class App:
                           d['empresa_nome'], d['empresa_id'], "logo",
                           d.get("empresa_tem_logo"), d.get("empresa_logo_em"),
                           classe="avatar avatar-mini")}
-                      <strong>{esc(d['empresa_nome'])}</strong> ·
+                      <strong>{esc(d['empresa_nome'])}</strong>
+                      {tpl.reputacao(d.get('empresa_reputacao_media'), d.get('empresa_reputacao_qtd'))} ·
                       {tpl.data_br(d['data'])} · {tpl.hora(d['inicio'])}–{tpl.hora(d['termino'])} ·
                       {esc(d['cidade'])}</p>
                       <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(d['meu_status'], d['meu_status'])}</span>
-                      {desistir}</p></article>"""
+                      {desistir}</p>{avaliar}</article>"""
                 return f"<h2>{titulo}</h2>{cards}"
 
             corpo = ("<h1>Minhas diárias</h1>"
@@ -561,6 +751,7 @@ class App:
                 return self.redirecionar("/perfil?aviso=Perfil+atualizado")
             corpo = f"""
             <h1>Meu perfil</h1>
+            <p>{tpl.reputacao(freelancer.get('reputacao_media'), freelancer.get('reputacao_qtd'))}</p>
             {tpl.form_imagem("/perfil/foto", "/perfil/foto/remover",
                              token_csrf, "Foto de perfil", freelancer, "foto")}
             <form method="post" action="/perfil" class="cartao form">
@@ -570,7 +761,10 @@ class App:
               <p class="meta">Telefone (login): {esc(freelancer['telefone'])} ·
               CPF: {esc(dom.mascarar_cpf(freelancer.get('cpf')))}</p>
               <button class="btn" type="submit">Salvar</button>
-            </form>"""
+            </form>
+            {tpl.bloco_notificacoes_telefone()}
+            <h2>Avaliações recebidas</h2>
+            {tpl.lista_avaliacoes(dom.avaliacoes_recebidas(db, freelancer["id"]))}"""
             return self.pagina(ctx, "Perfil", corpo)
         if caminho == "/perfil/foto" and metodo == "POST":
             self.conferir_csrf(ctx, form)
@@ -605,6 +799,11 @@ class App:
                 db.execute("UPDATE categorias SET ativa = 1 WHERE nome = ?", (nome,))
                 dom.auditar(db, "admin", "categoria_adicionar", nome)
                 return self.redirecionar("/admin?aviso=Categoria+salva")
+            m = re.match(r"^/admin/avaliacoes/(\d+)/(ocultar|reexibir)$", caminho)
+            if m:
+                dom.ocultar_avaliacao(db, int(m.group(1)),
+                                      m.group(2) == "ocultar")
+                return self.redirecionar("/admin?aviso=Avaliação+atualizada")
             m = re.match(r"^/admin/categorias/(\d+)/desativar$", caminho)
             if m:
                 db.execute("UPDATE categorias SET ativa = 0 WHERE id = ?", (int(m.group(1)),))
@@ -615,6 +814,13 @@ class App:
             "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
             "JOIN usuarios u ON u.id = d.empresa_id ORDER BY d.id DESC LIMIT 50")
         categorias = db.query("SELECT * FROM categorias ORDER BY nome")
+        avaliacoes = db.query(
+            "SELECT a.*, u.nome AS avaliador_nome, v.nome AS avaliado_nome, "
+            "d.funcao FROM avaliacoes a "
+            "JOIN usuarios u ON u.id = a.avaliador_id "
+            "JOIN usuarios v ON v.id = a.avaliado_id "
+            "JOIN diarias d ON d.id = a.diaria_id "
+            "ORDER BY a.id DESC LIMIT 50")
         linhas_usuarios = ""
         for u in usuarios:
             acao = "desbloquear" if u["bloqueado"] else "bloquear"
@@ -640,12 +846,27 @@ class App:
             linhas_categorias += (f'<p>{esc(c["nome"])} '
                                   f'{"<span class=badge alerta>inativa</span>" if not c["ativa"] else ""} '
                                   f'{desativar}</p>')
+        linhas_avaliacoes = ""
+        for a in avaliacoes:
+            acao = "reexibir" if a["oculta"] else "ocultar"
+            linhas_avaliacoes += f"""<article class="cartao">
+              <p>{tpl.estrelas(a['estrelas'])} {esc(a['avaliador_nome'])} →
+              {esc(a['avaliado_nome'])} <span class="meta">· {esc(a['funcao'])} ·
+              {tpl.data_br(a['criado_em'])}</span>
+              {'<span class="badge alerta">oculta</span>' if a['oculta'] else ''}</p>
+              {f"<p>{esc(a['comentario'])}</p>" if a['comentario'] else ''}
+              <form method="post" class="inline" action="/admin/avaliacoes/{a['id']}/{acao}">
+              {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">{acao.capitalize()}</button></form>
+            </article>"""
+        linhas_avaliacoes = linhas_avaliacoes or '<p class="vazio">Nenhuma avaliação ainda.</p>'
         corpo = f"""
         <h1>Administração</h1>
         <p class="meta">Banco: {esc(db.nome)} · configurado: {'sim' if self.configurado else 'não'}</p>
         <h2>Empresas e freelancers ({len(usuarios)})</h2>
         {linhas_usuarios or '<p class="vazio">Nenhum usuário ainda.</p>'}
         <h2>Diárias recentes</h2>{linhas_diarias}
+        <h2>Avaliações recentes (moderação)</h2>
+        {linhas_avaliacoes}
         <h2>Categorias</h2>
         <form method="post" action="/admin/categorias" class="cartao form">
           {tpl.csrf(token_csrf)}
@@ -742,9 +963,11 @@ def criar_handler(app):
                 else:
                     bruto = bruto_bytes.decode("utf-8", "replace")
                     form = {k: v[0] for k, v in parse_qs(bruto).items()}
+            cabecalhos = {k.lower(): v for k, v in self.headers.items()}
             try:
                 status, tipo, corpo, headers = app.tratar(
-                    metodo, parsed.path, query, form, self._cookies(), arquivos)
+                    metodo, parsed.path, query, form, self._cookies(), arquivos,
+                    cabecalhos)
             except Exception as e:  # nunca derruba o servidor
                 # Página e log genéricos: str(e) pode conter URL, token ou
                 # senha (ex.: exceção de rede do cliente Turso). Só o tipo.
@@ -753,11 +976,25 @@ def criar_handler(app):
                 corpo = ("<h1>Erro interno</h1><p>Algo falhou por aqui — "
                          "tente de novo em instantes.</p>").encode()
                 headers = []
+            # gzip de texto (HTML/CSS/JS/JSON/manifest): os estáticos já
+            # vêm pré-comprimidos da memória; o resto comprime aqui.
+            aceita_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "")
+            if aceita_gzip and status == 200 and len(corpo) > 512 and \
+                    tipo.split(";")[0] in ("text/html", "text/css",
+                                           "application/javascript",
+                                           "application/json",
+                                           "application/manifest+json"):
+                ativo = ESTATICOS.get(os.path.basename(parsed.path)) \
+                    if parsed.path.startswith("/static/") else None
+                corpo = ativo["gzip"] if ativo else gzip.compress(corpo, 6)
+                headers = headers + [("Content-Encoding", "gzip"),
+                                     ("Vary", "Accept-Encoding")]
             self.send_response(status)
             self.send_header("Content-Type", tipo)
             # HEAD: Content-Length é o do corpo que o GET devolveria,
             # mas nenhum byte de corpo vai na resposta.
             self.send_header("Content-Length", str(len(corpo)))
+            self.send_header("Connection", "keep-alive")
             self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in headers:
                 self.send_header(k, v)

@@ -6,6 +6,11 @@ Identidade: índigo profundo + âmbar, fundo claro quente, mobile-first.
 """
 from html import escape as esc
 
+# Versão dos estáticos (hash do conteúdo): definida pelo web.py na subida.
+# URL versionada + cache imutável = navegador nunca baixa CSS/JS de novo
+# enquanto não mudar.
+ASSET_VERSAO = "1"
+
 FASES = {
     "oculta": ("Ainda não abriu", "neutro"),
     "prioritarios": ("Só prioritários", "destaque"),
@@ -46,12 +51,12 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
         nav = _nav([("/empresa", "Início"), ("/empresa/diarias", "Minhas diárias"),
                     ("/empresa/prioritarios", "Prioritários"),
                     ("/empresa/configuracoes", "Empresa"),
-                    ("/notificacoes", f"Avisos{f' ({nao_lidas})' if nao_lidas else ''}")])
+                    ("/notificacoes", "Avisos")], nao_lidas)
     elif papel == "freelancer":
         nav = _nav([("/freelancer", "Início"), ("/diarias", "Encontrar diárias"),
                     ("/minhas-diarias", "Minhas diárias"),
-                    ("/notificacoes", f"Avisos{f' ({nao_lidas})' if nao_lidas else ''}"),
-                    ("/perfil", "Perfil")])
+                    ("/notificacoes", "Avisos"),
+                    ("/perfil", "Perfil")], nao_lidas)
     elif papel == "admin":
         nav = _nav([("/admin", "Administração")])
     conta = ""
@@ -79,19 +84,38 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
 <html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(titulo)} · Layon Work</title>
-<link rel="stylesheet" href="/static/style.css"></head>
+<meta name="description" content="Diárias de trabalho com prioridade: a empresa chama primeiro quem ela confia, depois abre para todos.">
+<meta name="theme-color" content="#2b2a6b">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icones/192.png">
+<link rel="apple-touch-icon" href="/icones/192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Layon Work">
+<link rel="preload" href="/static/style.css?v={ASSET_VERSAO}" as="style">
+<link rel="stylesheet" href="/static/style.css?v={ASSET_VERSAO}"></head>
 <body>
 <header class="topo"><a class="logo" href="/">Layon<span>Work</span></a>
 <div class="topo-conta">{conta}</div></header>
 <main class="pagina">{flash}{corpo}</main>
 {nav}
 <footer class="rodape">Layon Work — diárias com prioridade para quem a empresa confia.</footer>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v={ASSET_VERSAO}" defer></script>
 </body></html>"""
 
 
-def _nav(itens):
-    links = "".join(f'<a href="{href}">{esc(rotulo)}</a>' for href, rotulo in itens)
+def _nav(itens, nao_lidas=0):
+    links = ""
+    for href, rotulo in itens:
+        badge = ""
+        if href == "/notificacoes":
+            # Sino com contador: o JS atualiza via polling leve, sem
+            # recarregar a página.
+            badge = (f'<span class="sino" aria-hidden="true">🔔</span>'
+                     f'<span class="badge-contador" data-avisos-badge '
+                     f'{"hidden" if not nao_lidas else ""}>{nao_lidas}</span>')
+        links += f'<a href="{href}">{esc(rotulo)}{badge}</a>'
     return f'<nav class="nav-inferior">{links}</nav>'
 
 
@@ -190,6 +214,8 @@ def landing():
   veem primeiro e clicam <strong>EU VOU</strong>. Sobrou vaga? Abre automaticamente
   para todos no horário definido.</p>
   <div class="acoes">
+    <button class="btn btn-grande btn-ambar" type="button" data-instalar hidden>📲 Instalar o app no telefone</button>
+    <p class="meta" data-instalar-ios hidden>No iPhone: toque em <strong>Compartilhar</strong> e depois em <strong>Adicionar à Tela de Início</strong>.</p>
     <a class="btn btn-grande" href="/cadastro?tipo=empresa">Sou empresa — publicar diária</a>
     <a class="btn btn-grande btn-claro" href="/cadastro?tipo=freelancer">Sou freelancer — quero diárias</a>
   </div>
@@ -332,3 +358,72 @@ def card_diaria_freelancer(d, token):
   {f'<details><summary>Detalhes da diária</summary><p>{esc(d["descricao"])}</p></details>' if d['descricao'] else ''}
   <div class="diaria-acoes">{selo}{acao}</div>
 </article>"""
+
+
+# ---------------------------------------------------------- avaliações
+
+def reputacao(media, qtd):
+    """★ 4,8 (12) ou 'sem avaliações ainda'. Média vem do banco."""
+    if not qtd:
+        return '<span class="reputacao sem">sem avaliações ainda</span>'
+    texto = f"{float(media):.1f}".replace(".", ",")
+    return (f'<span class="reputacao" title="{qtd} avaliação(ões)">'
+            f'★ {texto} ({qtd})</span>')
+
+
+def estrelas(nota):
+    nota = int(nota or 0)
+    return '<span class="estrelas" aria-label="' + str(nota) + ' de 5">' + \
+        "★" * nota + "☆" * (5 - nota) + "</span>"
+
+
+def form_avaliacao(acao, token, rotulo, nota_atual=None, comentario=""):
+    """1–5 estrelas (radio) + comentário opcional. Reavaliar edita."""
+    radios = ""
+    for n in range(5, 0, -1):
+        marcado = " checked" if nota_atual == n else ""
+        radios += (f'<input type="radio" id="estrela-{n}-{abs(hash(acao)) % 99999}" '
+                   f'name="estrelas" value="{n}"{marcado} required>'
+                   f'<label for="estrela-{n}-{abs(hash(acao)) % 99999}" '
+                   f'title="{n} estrela(s)">★</label>')
+    return f"""
+<form method="post" action="{acao}" class="form avaliacao-form">
+  {csrf(token)}
+  <p><strong>{esc(rotulo)}</strong></p>
+  <div class="avaliacao-estrelas">{radios}</div>
+  <label class="campo"><span>Comentário (opcional)</span>
+  <textarea name="comentario" rows="2" maxlength="500"
+    placeholder="Como foi?">{esc(comentario or "")}</textarea></label>
+  <button class="btn btn-mini" type="submit">
+    {"Atualizar avaliação" if nota_atual else "Enviar avaliação"}</button>
+</form>"""
+
+
+def lista_avaliacoes(avaliacoes):
+    if not avaliacoes:
+        return '<p class="vazio">Nenhuma avaliação ainda.</p>'
+    itens = ""
+    for a in avaliacoes:
+        itens += f"""<article class="cartao avaliacao">
+          <p>{estrelas(a['estrelas'])} <strong>{esc(a['avaliador_nome'])}</strong>
+          <span class="meta">· {esc(a['funcao'])} · {data_br(a['criado_em'])}</span></p>
+          {f"<p>{esc(a['comentario'])}</p>" if a['comentario'] else ""}
+        </article>"""
+    return itens
+
+
+def bloco_notificacoes_telefone():
+    """Botão para ativar push no aparelho; o JS mostra o estado real
+    (ativado/negado/não suportado). iPhone exige o app instalado."""
+    return """
+<section class="cartao" data-push-bloco>
+  <h2>Notificações no telefone</h2>
+  <p class="meta" data-push-estado>Verificando este aparelho…</p>
+  <button class="btn" type="button" data-push-ativar hidden>
+    🔔 Ativar notificações neste aparelho</button>
+  <button class="btn btn-claro" type="button" data-instalar hidden>
+    📲 Instalar o app no telefone</button>
+  <p class="meta" data-instalar-ios hidden>No iPhone: toque em
+  <strong>Compartilhar</strong> → <strong>Adicionar à Tela de Início</strong>,
+  abra o app instalado e ative as notificações por lá.</p>
+</section>"""

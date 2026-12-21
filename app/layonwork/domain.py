@@ -168,10 +168,20 @@ def cadastrar(db, tipo, nome, telefone, cpf, cidade, senha, consentimento):
     return buscar_usuario(db, uid)
 
 
+# Reputação (média/qtd. de avaliações visíveis) como subconsultas na mesma
+# query — sem roundtrip extra ao Turso. {alias} = alias da tabela usuarios.
+_REPUTACAO = (
+    "(SELECT AVG(estrelas) FROM avaliacoes "
+    " WHERE avaliado_id = {alias}.id AND oculta = 0) AS reputacao_media, "
+    "(SELECT COUNT(*) FROM avaliacoes "
+    " WHERE avaliado_id = {alias}.id AND oculta = 0) AS reputacao_qtd")
+
+
 def buscar_usuario(db, uid):
     linhas = db.query(
         "SELECT u.*, (i.usuario_id IS NOT NULL) AS tem_imagem, "
-        "i.atualizado_em AS imagem_em FROM usuarios u "
+        "i.atualizado_em AS imagem_em, " + _REPUTACAO.format(alias="u") +
+        " FROM usuarios u "
         "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id WHERE u.id = ?",
         (uid,))
     return linhas[0] if linhas else None
@@ -278,21 +288,35 @@ def criar_sessao(db, usuario_id, papel):
 
 
 def sessao_usuario(db, token):
-    """Retorna (usuario|None, papel) ou (None, None)."""
+    """Retorna (usuario|None, papel) ou (None, None).
+
+    Uma consulta só (antes eram 2–3): sessão + usuário + imagem +
+    reputação + contador de avisos não lidos, tudo com JOIN/subconsulta.
+    O usuário devolvido traz `avisos_nao_lidos` para o sino da interface.
+    """
     if not token:
         return None, None
-    linhas = db.query("SELECT * FROM sessoes WHERE token = ?", (token,))
+    linhas = db.query(
+        "SELECT s.papel AS sessao_papel, s.expira_em, u.*, "
+        "(i.usuario_id IS NOT NULL) AS tem_imagem, "
+        "i.atualizado_em AS imagem_em, " + _REPUTACAO.format(alias="u") + ", "
+        "(SELECT COUNT(*) FROM notificacoes n "
+        " WHERE n.usuario_id = u.id AND n.lida = 0) AS avisos_nao_lidos "
+        "FROM sessoes s LEFT JOIN usuarios u ON u.id = s.usuario_id "
+        "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
+        "WHERE s.token = ?", (token,))
     if not linhas:
         return None, None
     s = linhas[0]
     if parse_dt(s["expira_em"]) < agora():
         db.execute("DELETE FROM sessoes WHERE token = ?", (token,))
         return None, None
-    if s["papel"] == "admin":
+    if s["sessao_papel"] == "admin":
         return None, "admin"
-    usuario = buscar_usuario(db, s["usuario_id"])
-    if not usuario or usuario["bloqueado"]:
+    if not s["id"] or s["bloqueado"]:
         return None, None
+    usuario = {k: v for k, v in s.items()
+               if k not in ("sessao_papel", "expira_em")}
     return usuario, usuario["tipo"]
 
 
@@ -377,7 +401,11 @@ def buscar_diaria(db, diaria_id):
     linhas = db.query(
         "SELECT d.*, u.nome AS empresa_nome, "
         "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
-        "i.atualizado_em AS empresa_logo_em FROM diarias d "
+        "i.atualizado_em AS empresa_logo_em, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "empresa_reputacao_media").replace(
+            "reputacao_qtd", "empresa_reputacao_qtd")
+        + " FROM diarias d "
         "JOIN usuarios u ON u.id = d.empresa_id "
         "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
         "WHERE d.id = ?", (diaria_id,))
@@ -696,7 +724,10 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
         "(im.usuario_id IS NOT NULL) AS freelancer_tem_foto, "
         "im.atualizado_em AS freelancer_foto_em, "
         "EXISTS (SELECT 1 FROM prioritarios p WHERE p.empresa_id = ? "
-        "        AND p.freelancer_id = i.freelancer_id) AS prioritario "
+        "        AND p.freelancer_id = i.freelancer_id) AS prioritario, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "freelancer_reputacao_media").replace(
+            "reputacao_qtd", "freelancer_reputacao_qtd") + " "
         "FROM interesses i JOIN usuarios u ON u.id = i.freelancer_id "
         "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
         "WHERE i.diaria_id = ? ORDER BY i.criado_em", (empresa_id, diaria_id))
@@ -705,15 +736,23 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
 # ------------------------------------------------------- listagens / telas
 
 def diarias_da_empresa(db, empresa_id):
+    """Uma consulta só: contagens por subconsulta (antes era 1 + N)."""
     diarias = db.query(
         "SELECT d.*, u.nome AS empresa_nome, "
         "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
-        "i.atualizado_em AS empresa_logo_em FROM diarias d "
+        "i.atualizado_em AS empresa_logo_em, "
+        "(SELECT COUNT(*) FROM interesses x WHERE x.diaria_id = d.id "
+        " AND x.status = 'interessado') AS n_interessados, "
+        "(SELECT COUNT(*) FROM interesses x WHERE x.diaria_id = d.id "
+        " AND x.status = 'confirmado') AS n_confirmados "
+        "FROM diarias d "
         "JOIN usuarios u ON u.id = d.empresa_id "
         "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
         "WHERE d.empresa_id = ? ORDER BY d.data, d.inicio", (empresa_id,))
     for d in diarias:
-        d["contagens"] = contagens(db, d["id"])
+        d["contagens"] = {"interessados": d.pop("n_interessados"),
+                          "confirmados": d.pop("n_confirmados"),
+                          "nao_confirmados": 0, "desistiram": 0}
         d["fase"] = fase(d, d["contagens"]["confirmados"])
     return diarias
 
@@ -722,22 +761,40 @@ def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None,
                         gerar_avisos=True):
     """Diárias visíveis para o freelancer agora + gera notificações de
     liberação (prioritária/geral) uma única vez por usuário/diária/fase.
-    gerar_avisos=False (HEAD) só lê, sem gravar notificação."""
+    gerar_avisos=False (HEAD) só lê, sem gravar notificação.
+
+    Uma consulta só traz contagens, prioritário, meu status e reputação
+    da empresa (antes eram 1 + 3 por diária — o gargalo no Turso).
+    """
     momento = momento or agora()
     filtros = filtros or {}
     diarias = db.query(
         "SELECT d.*, u.nome AS empresa_nome, "
         "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
-        "i.atualizado_em AS empresa_logo_em FROM diarias d "
+        "i.atualizado_em AS empresa_logo_em, "
+        "(SELECT COUNT(*) FROM interesses x WHERE x.diaria_id = d.id "
+        " AND x.status = 'interessado') AS n_interessados, "
+        "(SELECT COUNT(*) FROM interesses x WHERE x.diaria_id = d.id "
+        " AND x.status = 'confirmado') AS n_confirmados, "
+        "EXISTS (SELECT 1 FROM prioritarios p WHERE p.empresa_id = d.empresa_id "
+        "        AND p.freelancer_id = ?) AS prioritario, "
+        "(SELECT status FROM interesses x WHERE x.diaria_id = d.id "
+        " AND x.freelancer_id = ?) AS meu_status, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "empresa_reputacao_media").replace(
+            "reputacao_qtd", "empresa_reputacao_qtd")
+        + " FROM diarias d "
         "JOIN usuarios u ON u.id = d.empresa_id "
         "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
         "WHERE d.status = 'ativa' AND d.inicio > ? ORDER BY d.data, d.inicio",
-        (fmt_dt(momento),))
+        (freelancer_id, freelancer_id, fmt_dt(momento)))
     resultado = []
     for d in diarias:
-        c = contagens(db, d["id"])
+        c = {"interessados": d.pop("n_interessados"),
+             "confirmados": d.pop("n_confirmados"),
+             "nao_confirmados": 0, "desistiram": 0}
         f = fase(d, c["confirmados"], momento)
-        prioritario = eh_prioritario(db, d["empresa_id"], freelancer_id)
+        prioritario = bool(d["prioritario"])
         if gerar_avisos and f == "prioritarios" and prioritario:
             notificar(db, freelancer_id, "liberacao_prioritaria",
                       f"Abriu pra você primeiro: {d['funcao']}",
@@ -763,13 +820,9 @@ def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None,
             continue
         if filtros.get("valor_max") and d["valor_centavos"] > filtros["valor_max"]:
             continue
-        meu = db.query(
-            "SELECT status FROM interesses WHERE diaria_id = ? AND freelancer_id = ?",
-            (d["id"], freelancer_id))
         d["contagens"] = c
         d["fase"] = f
         d["prioritario"] = prioritario
-        d["meu_status"] = meu[0]["status"] if meu else None
         d["vagas_restantes"] = max(0, d["vagas"] - c["confirmados"])
         resultado.append(d)
     return resultado
@@ -780,12 +833,20 @@ def minhas_diarias(db, freelancer_id):
         "SELECT i.status AS meu_status, i.criado_em AS interesse_em, d.*, "
         "u.nome AS empresa_nome, "
         "(im.usuario_id IS NOT NULL) AS empresa_tem_logo, "
-        "im.atualizado_em AS empresa_logo_em FROM interesses i "
+        "im.atualizado_em AS empresa_logo_em, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "empresa_reputacao_media").replace(
+            "reputacao_qtd", "empresa_reputacao_qtd")
+        + ", (SELECT estrelas FROM avaliacoes a WHERE a.diaria_id = d.id "
+        "    AND a.avaliador_id = ?) AS minha_avaliacao, "
+        "(SELECT comentario FROM avaliacoes a WHERE a.diaria_id = d.id "
+        "    AND a.avaliador_id = ?) AS meu_comentario "
+        "FROM interesses i "
         "JOIN diarias d ON d.id = i.diaria_id "
         "JOIN usuarios u ON u.id = d.empresa_id "
         "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
         "WHERE i.freelancer_id = ? ORDER BY d.data DESC, d.inicio DESC",
-        (freelancer_id,))
+        (freelancer_id, freelancer_id, freelancer_id))
     grupos = {"aguardando": [], "confirmadas": [], "encerradas": []}
     for l in linhas:
         if l["meu_status"] == "interessado":
@@ -817,3 +878,181 @@ def marcar_notificacoes_lidas(db, usuario_id):
 def categorias_ativas(db):
     return [l["nome"] for l in db.query(
         "SELECT nome FROM categorias WHERE ativa = 1 ORDER BY nome")]
+
+
+# --------------------------------------------------------------- avaliações
+
+def avaliacao_liberada(diaria, momento=None):
+    """Avaliar só depois do término: antes vira retaliação/pressão."""
+    return (momento or agora()) >= parse_dt(diaria["termino"])
+
+
+def avaliar(db, avaliador, diaria_id, estrelas, comentario="", momento=None):
+    """Empresa avalia freelancer confirmado e vice-versa, após o término.
+
+    Uma avaliação por diária por lado; reavaliar edita a própria (criação e
+    edição registradas). Ninguém apaga/edita avaliação alheia: a linha é
+    sempre (diaria, avaliador da sessão). Tudo salvo no banco.
+    """
+    momento = momento or agora()
+    try:
+        estrelas = int(estrelas)
+    except (TypeError, ValueError):
+        estrelas = 0
+    if estrelas < 1 or estrelas > 5:
+        raise Erro("escolha de 1 a 5 estrelas")
+    comentario = (comentario or "").strip()[:500]
+    diaria = buscar_diaria(db, diaria_id)
+    if not diaria:
+        raise Erro("diária não encontrada")
+    if diaria["status"] == "cancelada":
+        raise Erro("diária cancelada não recebe avaliação")
+    if not avaliacao_liberada(diaria, momento):
+        raise Erro("a avaliação libera depois do término da diária "
+                   f"({diaria['data'][8:10]}/{diaria['data'][5:7]} "
+                   f"às {diaria['termino'][11:16]})")
+    if avaliador["tipo"] == "empresa":
+        # Empresa avalia um freelancer específico: avaliar_freelancer().
+        raise Erro("escolha o freelancer confirmado para avaliar")
+    # Freelancer avalia a empresa da diária em que foi confirmado.
+    interesse = db.query(
+        "SELECT status FROM interesses WHERE diaria_id = ? AND freelancer_id = ?",
+        (diaria_id, avaliador["id"]))
+    if not interesse or interesse[0]["status"] != "confirmado":
+        raise Erro("só quem foi confirmado e trabalhou pode avaliar")
+    return _gravar_avaliacao(db, diaria, avaliador["id"],
+                             diaria["empresa_id"], estrelas, comentario, momento)
+
+
+def avaliar_freelancer(db, empresa, diaria_id, freelancer_id, estrelas,
+                       comentario="", momento=None):
+    momento = momento or agora()
+    try:
+        estrelas = int(estrelas)
+    except (TypeError, ValueError):
+        estrelas = 0
+    if estrelas < 1 or estrelas > 5:
+        raise Erro("escolha de 1 a 5 estrelas")
+    diaria = diaria_da_empresa(db, empresa["id"], diaria_id)
+    if diaria["status"] == "cancelada":
+        raise Erro("diária cancelada não recebe avaliação")
+    if not avaliacao_liberada(diaria, momento):
+        raise Erro("a avaliação libera depois do término da diária")
+    interesse = db.query(
+        "SELECT status FROM interesses WHERE diaria_id = ? AND freelancer_id = ?",
+        (diaria_id, freelancer_id))
+    if not interesse or interesse[0]["status"] != "confirmado":
+        raise Erro("só dá para avaliar freelancer confirmado nesta diária")
+    return _gravar_avaliacao(db, diaria, empresa["id"], freelancer_id,
+                             estrelas, (comentario or "").strip()[:500], momento)
+
+
+def _gravar_avaliacao(db, diaria, avaliador_id, avaliado_id, estrelas,
+                      comentario, momento):
+    if avaliador_id == avaliado_id:
+        raise Erro("não dá para avaliar a si mesmo")
+    agora_txt = fmt_dt(momento)
+    existente = db.query(
+        "SELECT id, oculta FROM avaliacoes WHERE diaria_id = ? AND avaliador_id = ?",
+        (diaria["id"], avaliador_id))
+    if existente:
+        # Editar a própria: se o admin ocultou, continua oculta.
+        db.execute(
+            "UPDATE avaliacoes SET estrelas = ?, comentario = ?, "
+            "atualizado_em = ? WHERE id = ?",
+            (estrelas, comentario, agora_txt, existente[0]["id"]))
+        acao = "avaliacao_editada"
+    else:
+        db.execute(
+            "INSERT INTO avaliacoes (diaria_id, avaliador_id, avaliado_id, "
+            "estrelas, comentario, criado_em, atualizado_em) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (diaria["id"], avaliador_id, avaliado_id, estrelas, comentario,
+             agora_txt, agora_txt))
+        acao = "avaliacao_criada"
+    # Auditoria sem o conteúdo: só quem, qual diária, quantas estrelas.
+    auditar(db, avaliador_id, acao,
+            f"diaria={diaria['id']} avaliado={avaliado_id} estrelas={estrelas}")
+    notificar(db, avaliado_id, "avaliacao_recebida",
+              f"Você recebeu uma avaliação: {estrelas} estrela(s)",
+              f"Referente à diária {diaria['funcao']} de "
+              f"{diaria['data'][8:10]}/{diaria['data'][5:7]}.",
+              diaria["id"])
+    return True
+
+
+def reputacao(db, usuario_id):
+    linhas = db.query(
+        "SELECT AVG(estrelas) AS media, COUNT(*) AS qtd FROM avaliacoes "
+        "WHERE avaliado_id = ? AND oculta = 0", (usuario_id,))
+    linha = linhas[0] if linhas else {"media": None, "qtd": 0}
+    return {"media": linha["media"], "qtd": linha["qtd"] or 0}
+
+
+def avaliacoes_recebidas(db, usuario_id, limite=10):
+    """Comentários recentes visíveis (ocultas pelo admin não aparecem)."""
+    return db.query(
+        "SELECT a.estrelas, a.comentario, a.criado_em, a.atualizado_em, "
+        "u.nome AS avaliador_nome, d.funcao FROM avaliacoes a "
+        "JOIN usuarios u ON u.id = a.avaliador_id "
+        "JOIN diarias d ON d.id = a.diaria_id "
+        "WHERE a.avaliado_id = ? AND a.oculta = 0 "
+        "ORDER BY a.id DESC LIMIT ?", (usuario_id, limite))
+
+
+def avaliacoes_da_diaria(db, diaria_id):
+    return db.query(
+        "SELECT a.*, u.nome AS avaliador_nome, v.nome AS avaliado_nome "
+        "FROM avaliacoes a JOIN usuarios u ON u.id = a.avaliador_id "
+        "JOIN usuarios v ON v.id = a.avaliado_id "
+        "WHERE a.diaria_id = ? ORDER BY a.id", (diaria_id,))
+
+
+def ocultar_avaliacao(db, avaliacao_id, ocultar=True):
+    afetadas, _ = db.execute(
+        "UPDATE avaliacoes SET oculta = ? WHERE id = ?",
+        (1 if ocultar else 0, avaliacao_id))
+    if not afetadas:
+        raise Erro("avaliação não encontrada")
+    auditar(db, "admin", "avaliacao_ocultada" if ocultar else "avaliacao_reexibida",
+            str(avaliacao_id))
+
+
+# ------------------------------------------------------------ Web Push (PWA)
+
+def salvar_assinatura_push(db, usuario_id, endpoint, p256dh="", auth=""):
+    endpoint = (endpoint or "").strip()
+    if not endpoint.startswith("https://") or len(endpoint) > 1000:
+        raise Erro("assinatura de notificação inválida")
+    agora_txt = fmt_dt(agora())
+    db.execute(
+        "INSERT INTO push_assinaturas (usuario_id, endpoint, p256dh, auth, "
+        "criado_em, atualizado_em) VALUES (?,?,?,?,?,?) "
+        "ON CONFLICT(endpoint) DO UPDATE SET usuario_id = excluded.usuario_id, "
+        "p256dh = excluded.p256dh, auth = excluded.auth, "
+        "atualizado_em = excluded.atualizado_em",
+        (usuario_id, endpoint, (p256dh or "")[:200], (auth or "")[:100],
+         agora_txt, agora_txt))
+    # Auditoria sem endpoint/chaves — só o evento.
+    auditar(db, usuario_id, "push_ativado")
+    return True
+
+
+def remover_assinatura_push(db, usuario_id, endpoint):
+    afetadas, _ = db.execute(
+        "DELETE FROM push_assinaturas WHERE usuario_id = ? AND endpoint = ?",
+        (usuario_id, (endpoint or "").strip()))
+    if afetadas:
+        auditar(db, usuario_id, "push_desativado")
+    return bool(afetadas)
+
+
+def assinaturas_push(db, usuario_id):
+    return db.query(
+        "SELECT endpoint, p256dh, auth FROM push_assinaturas "
+        "WHERE usuario_id = ?", (usuario_id,))
+
+
+def remover_assinatura_morta(db, endpoint):
+    """Push service respondeu 404/410: assinatura morreu, apaga."""
+    db.execute("DELETE FROM push_assinaturas WHERE endpoint = ?", (endpoint,))
