@@ -1,7 +1,7 @@
 """Templates HTML do Layon Work (interface base).
 
-Organizados em funções pequenas para serem substituídos/refinados a partir
-do protótipo gerado no Google AI Studio, sem tocar nas rotas nem no domínio.
+Organizados em funções pequenas para serem substituídos/refinados
+sem tocar nas rotas nem no domínio.
 Identidade: índigo profundo + âmbar, fundo claro quente, mobile-first.
 """
 from html import escape as esc
