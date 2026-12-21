@@ -119,6 +119,11 @@ python3 -m unittest discover -s tests -v
    `https://<servico>.onrender.com/api/health` →
    `{"ok": true, "banco": "turso", "configurado": true}`.
    O schema e as categorias iniciais são criados sozinhos na primeira subida.
+6. Monitoramento (UptimeRobot): monitor HTTP(s) em
+   `https://<servico>.onrender.com/api/health`. O servidor responde
+   `HEAD` como o `GET` correspondente (mesmo status e cabeçalhos, sem
+   corpo e sem efeito colateral), então a checagem do monitor não marca
+   Down com 501 — e o ping periódico também mantém o Render free acordado.
 
 ## Escopo
 
