@@ -253,6 +253,7 @@ SCHEMA = [
         inicio TEXT NOT NULL,
         termino TEXT NOT NULL,
         valor_centavos INTEGER NOT NULL DEFAULT 0,
+        prazo_pagamento_dias INTEGER NOT NULL DEFAULT 0,
         vagas INTEGER NOT NULL DEFAULT 1,
         cidade TEXT NOT NULL DEFAULT '',
         local TEXT NOT NULL DEFAULT '',
@@ -420,6 +421,9 @@ SCHEMA = [
     "ON listas_presenca(status, fechada_em)",
     "CREATE INDEX IF NOT EXISTS idx_bloqueios_falta_freelancer "
     "ON bloqueios_falta(freelancer_id, fim_em)",
+    # Prazo de pagamento: filtro do freelancer e vencimentos/atrasos.
+    "CREATE INDEX IF NOT EXISTS idx_presencas_pagamento "
+    "ON presencas(status, pago_em, diaria_id)",
 ]
 
 CATEGORIAS_INICIAIS = [
@@ -447,6 +451,14 @@ def inicializar(db):
         db.execute("ALTER TABLE sessoes ADD COLUMN ultima_atividade_em TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS idx_sessoes_atividade "
                "ON sessoes(ultima_atividade_em)")
+    # Migração idempotente: diária antiga ganha prazo de pagamento com o
+    # padrão "no mesmo dia" (0), sem apagar nem alterar mais nada.
+    colunas_diaria = [l["name"] for l in db.query("PRAGMA table_info(diarias)")]
+    if "prazo_pagamento_dias" not in colunas_diaria:
+        db.execute("ALTER TABLE diarias ADD COLUMN "
+                   "prazo_pagamento_dias INTEGER NOT NULL DEFAULT 0")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_diarias_prazo_pagamento "
+               "ON diarias(prazo_pagamento_dias)")
     # Um INSERT só (antes eram 9 roundtrips ao Turso a cada subida).
     valores = ",".join("(?) " for _ in CATEGORIAS_INICIAIS).replace(" ", "")
     db.execute(f"INSERT OR IGNORE INTO categorias (nome) VALUES {valores}",

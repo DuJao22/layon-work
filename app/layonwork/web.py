@@ -68,6 +68,15 @@ def _carregar_estaticos():
 ESTATICOS, ASSET_VERSAO = _carregar_estaticos()
 
 
+def _periodo_query(query):
+    """Período do histórico: só valores conhecidos (0 = tudo)."""
+    try:
+        dias = int(query.get("periodo", ["0"])[0])
+    except (TypeError, ValueError):
+        return 0
+    return dias if dias in (30, 90, 365) else 0
+
+
 def _csrf(token_sessao):
     return hmac.new(b"layonwork-csrf", (token_sessao or "").encode(),
                     hashlib.sha256).hexdigest()[:32]
@@ -391,6 +400,7 @@ class App:
 
         # freelancer
         if caminho in ("/freelancer", "/diarias", "/minhas-diarias", "/perfil",
+                       "/historico",
                        "/perfil/foto", "/perfil/foto/remover") \
                 or re.match(r"^/diarias/\d+/(eu-vou|desistir|avaliar|recebimento)$", caminho):
             self.exigir(ctx, "freelancer")
@@ -431,6 +441,33 @@ class App:
             confirmados = sum(d["contagens"]["confirmados"] for d in diarias)
             pendentes = dom.presencas_pendentes_empresa(
                 db, empresa["id"], gerar_aviso=not ctx["somente_leitura"])
+            pag = dom.avisos_pagamento_empresa(
+                db, empresa["id"], gerar_aviso=not ctx["somente_leitura"])
+            if pag["criou_aviso"]:
+                push_mod.enviar_async(db, empresa["id"])
+            atrasados = [p for p in pag["pendentes"]
+                         if p["pagamento"]["estado"] == "atrasado"]
+            vencendo = [p for p in pag["pendentes"]
+                        if p["pagamento"]["estado"] == "vence_hoje"]
+            aviso_pagamento = ""
+            if atrasados or vencendo:
+                partes = []
+                if atrasados:
+                    partes.append(
+                        f"<strong>{len(atrasados)} pagamento(s) "
+                        "atrasado(s)</strong> somando "
+                        + tpl.dinheiro(sum(p["valor_centavos"]
+                                           for p in atrasados)))
+                if vencendo:
+                    partes.append(
+                        f"<strong>{len(vencendo)} vencendo hoje</strong> "
+                        "somando " + tpl.dinheiro(
+                            sum(p["valor_centavos"] for p in vencendo)))
+                aviso_pagamento = f"""<div class="flash {
+                    'erro' if atrasados else 'atencao'}" role="alert">
+                  💸 {' · '.join(partes)}.
+                  <a href="/empresa/financeiro">Ver financeiro e pagar</a>
+                  </div>"""
             aviso_presenca = ""
             if pendentes:
                 itens = "".join(
@@ -446,6 +483,7 @@ class App:
             <h1 class="com-avatar">{tpl.avatar(empresa['nome'], empresa['id'],
                 "logo", empresa.get("tem_imagem"), empresa.get("imagem_em"),
                 classe="avatar avatar-grande")} Olá, {esc(empresa['nome'])}</h1>
+            {aviso_pagamento}
             {aviso_presenca}
             {'' if empresa.get("tem_imagem") else
              '<p class="meta">Sua empresa ainda não tem logo — '
@@ -458,7 +496,9 @@ class App:
               <div><strong>{confirmados}</strong><span>confirmados</span></div>
             </div>
             <p><a class="btn btn-grande" href="/empresa/diarias/nova">+ Publicar diária</a></p>
-            <p><a class="btn btn-claro" href="/empresa/financeiro">🧾 Financeiro — presenças e pagamentos</a></p>
+            <p><a class="btn btn-claro" href="/empresa/financeiro">🧾 Financeiro — presenças e pagamentos</a>
+            <a class="btn btn-claro" href="/empresa/historico">🗂️ Histórico — quem trabalhou</a>
+            <a class="btn btn-claro" href="/empresa/prioritarios">⭐ Prioritários</a></p>
             <h2>Hoje</h2>{''.join(tpl.card_diaria_empresa(d) for d in de_hoje) or '<p class="vazio">Nenhuma diária hoje.</p>'}
             <h2>Próximas</h2>{''.join(tpl.card_diaria_empresa(d) for d in proximas[:5]) or '<p class="vazio">Nenhuma diária próxima.</p>'}"""
             return self.pagina(ctx, "Início", corpo)
@@ -623,7 +663,25 @@ class App:
             if interesse:
                 push_mod.enviar_async(db, interesse[0]["freelancer_id"])
             return self.redirecionar(f"/empresa/diarias/{diaria_id}?aviso={aviso}")
+        if caminho == "/empresa/historico" and metodo == "GET":
+            historico = dom.historico_empresa(
+                db, empresa["id"],
+                periodo_dias=_periodo_query(query),
+                busca=query.get("busca", [""])[0][:80])
+            return self.pagina(ctx, "Histórico",
+                               tpl.pagina_historico_empresa(historico))
+        m = re.match(r"^/empresa/historico/freelancer/(\d+)$", caminho)
+        if m and metodo == "GET":
+            dados = dom.historico_freelancer_na_empresa(
+                db, empresa["id"], int(m.group(1)))
+            return self.pagina(
+                ctx, "Histórico do freelancer",
+                tpl.pagina_historico_freelancer_na_empresa(dados))
         if caminho == "/empresa/financeiro" and metodo == "GET":
+            pag = dom.avisos_pagamento_empresa(
+                db, empresa["id"], gerar_aviso=not ctx["somente_leitura"])
+            if pag["criou_aviso"]:
+                push_mod.enviar_async(db, empresa["id"])
             return self.pagina(
                 ctx, "Financeiro",
                 tpl.pagina_financeiro_empresa(
@@ -746,6 +804,11 @@ class App:
         db, freelancer = self.db, ctx["usuario"]
         token_csrf = _csrf(ctx["token"])
         if caminho == "/freelancer" and metodo == "GET":
+            pag = dom.avisos_pagamento_freelancer(
+                db, freelancer["id"],
+                gerar_aviso=not ctx["somente_leitura"])
+            if pag["criou_aviso"]:
+                push_mod.enviar_async(db, freelancer["id"])
             disponiveis = dom.diarias_disponiveis(
                 db, freelancer["id"], gerar_avisos=not ctx["somente_leitura"])
             minhas = dom.minhas_diarias(db, freelancer["id"])
@@ -786,6 +849,11 @@ class App:
                         filtros[chave] = int(round(float(bruto) * 100))
                     except ValueError:
                         pass
+            if query.get("prazo_max", [""])[0] != "":
+                try:
+                    filtros["prazo_max"] = int(query["prazo_max"][0])
+                except ValueError:
+                    pass
             disponiveis = dom.diarias_disponiveis(
                 db, freelancer["id"], filtros,
                 gerar_avisos=not ctx["somente_leitura"])
@@ -803,6 +871,15 @@ class App:
                 {tpl.campo("Valor mín. (R$)", "valor_min", query.get("valor_min", [""])[0], inputmode="decimal")}
                 {tpl.campo("Valor máx. (R$)", "valor_max", query.get("valor_max", [""])[0], inputmode="decimal")}
               </div>
+              <label class="campo"><span>💸 Pagamento em até</span>
+                <select name="prazo_max">
+                  <option value="">Qualquer prazo</option>
+                  {''.join(
+                      f'<option value="{dias}"'
+                      f'{" selected" if filtros.get("prazo_max") == dias else ""}>'
+                      f'{rotulo}</option>'
+                      for dias, rotulo in tpl.PRAZOS_PAGAMENTO)}
+                </select></label>
               <button class="btn btn-claro" type="submit">Filtrar</button>
             </form>
             {''.join(tpl.card_diaria_freelancer(
@@ -837,6 +914,11 @@ class App:
             dom.desistir(db, freelancer["id"], diaria_id)
             return self.redirecionar("/minhas-diarias?aviso=Desistência+registrada")
         if caminho == "/minhas-diarias" and metodo == "GET":
+            pag = dom.avisos_pagamento_freelancer(
+                db, freelancer["id"],
+                gerar_aviso=not ctx["somente_leitura"])
+            if pag["criou_aviso"]:
+                push_mod.enviar_async(db, freelancer["id"])
             grupos = dom.minhas_diarias(db, freelancer["id"])
 
             def secao(titulo, itens, com_desistir=False):
@@ -848,16 +930,21 @@ class App:
                     if com_desistir:
                         desistir = (f'<form method="post" class="inline" action="/diarias/{d["id"]}/desistir">'
                                     f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">Desistir</button></form>')
-                    presenca_html = ""
-                    if d.get("lista_status") == "fechada" and \
-                            d.get("presenca_status"):
-                        if d["presenca_status"] == "presente":
-                            if d.get("recebimento_confirmado_em"):
-                                pagamento = ('<span class="badge ok">'
-                                             'recebido ✓</span>')
-                            elif d.get("pago_em"):
-                                pagamento = f"""
-                                <span class="badge ok">empresa marcou pago</span>
+                    presenca_html = tpl.prazo_pagamento_html(d)
+                    if d["meu_status"] == "confirmado":
+                        extras = ""
+                        if d.get("lista_status") == "fechada" and \
+                                d.get("presenca_status"):
+                            extras = tpl.badge_presenca(
+                                d["presenca_status"]) + " "
+                            if d["presenca_status"] == "ausente":
+                                extras += ('<span class="meta">falta '
+                                           'registrada — 3 faltas '
+                                           'bloqueiam</span> ')
+                        confirmar_rec = ""
+                        if d.get("pago_em") and not d.get(
+                                "recebimento_confirmado_em"):
+                            confirmar_rec = f"""
                                 <form method="post" class="inline"
                                       action="/diarias/{d['id']}/recebimento">
                                   {tpl.csrf(token_csrf)}
@@ -865,20 +952,10 @@ class App:
                                           type="submit">
                                     Confirmar recebimento</button>
                                 </form>"""
-                            else:
-                                pagamento = (
-                                    '<span class="badge destaque">a receber '
-                                    + tpl.dinheiro(
-                                        d["presenca_valor_centavos"] or 0)
-                                    + '</span>')
-                            presenca_html = (
-                                f"<p>{tpl.badge_presenca('presente')} "
-                                f"{pagamento}</p>")
-                        else:
-                            presenca_html = (
-                                f"<p>{tpl.badge_presenca('ausente')} "
-                                '<span class="meta">falta registrada no '
-                                'histórico — 3 faltas bloqueiam</span></p>')
+                        presenca_html += (
+                            f"<p>{extras}"
+                            f"{tpl.badge_pagamento(d.get('pagamento'))}"
+                            f"{confirmar_rec}</p>")
                     avaliar = ""
                     if d["meu_status"] == "confirmado":
                         if dom.avaliacao_liberada(d):
@@ -912,6 +989,10 @@ class App:
                      + f"""<div class="numeros">
                        <div><strong>{tpl.dinheiro(financeiro['a_receber_centavos'])}</strong>
                        <span>a receber</span></div>
+                       <div><strong>{tpl.dinheiro(financeiro.get('vencendo_hoje_centavos', 0))}</strong>
+                       <span>vencendo hoje ({financeiro.get('vencendo_hoje_qtd', 0)})</span></div>
+                       <div><strong>{tpl.dinheiro(financeiro.get('atrasados_centavos', 0))}</strong>
+                       <span>⚠️ atrasado ({financeiro.get('atrasados_qtd', 0)})</span></div>
                        <div><strong>{tpl.dinheiro(financeiro['recebido_centavos'])}</strong>
                        <span>já recebido</span></div>
                        <div><strong>{resumo['presencas']}</strong>
@@ -923,6 +1004,13 @@ class App:
                      + secao("Aguardando confirmação", grupos["aguardando"], True)
                      + secao("Histórico", grupos["encerradas"]))
             return self.pagina(ctx, "Minhas diárias", corpo)
+        if caminho == "/historico" and metodo == "GET":
+            historico = dom.historico_freelancer(
+                db, freelancer["id"],
+                periodo_dias=_periodo_query(query),
+                busca=query.get("busca", [""])[0][:80])
+            return self.pagina(ctx, "Meu histórico",
+                               tpl.pagina_historico_freelancer(historico))
         if caminho == "/perfil":
             if metodo == "POST":
                 self.conferir_csrf(ctx, form)
@@ -1017,6 +1105,11 @@ class App:
                 push_mod.enviar_async(
                     db, resultado["presenca"]["freelancer_id"])
                 return self.redirecionar("/admin?aviso=Presença+corrigida")
+        m = re.match(r"^/admin/usuarios/(\d+)/historico$", caminho)
+        if m and metodo == "GET":
+            dados = dom.historico_admin_usuario(db, int(m.group(1)))
+            return self.pagina(ctx, "Histórico do usuário",
+                               tpl.pagina_historico_admin(dados))
         # Dashboard dinâmica (5 consultas agregadas) + gestão abaixo.
         periodo = 14 if query.get("periodo", ["30"])[0] == "14" else 30
         dados = dom.dashboard_admin(db, periodo)
@@ -1043,6 +1136,7 @@ class App:
               {'<span class="badge alerta">bloqueado</span>' if u['bloqueado'] else ''}</h3>
               <p class="meta">{esc(tpl.mascarar_telefone(u['telefone']))} · CPF {esc(dom.mascarar_cpf(u.get('cpf')))} ·
               {esc(u['cidade'])} · desde {tpl.data_br(u['criado_em'])}</p>
+              <a class="btn btn-mini btn-claro" href="/admin/usuarios/{u['id']}/historico">🗂️ Histórico</a>
               <form method="post" class="inline" action="/admin/usuarios/{u['id']}/{acao}">
               {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">{acao.capitalize()}</button></form>
             </article>"""

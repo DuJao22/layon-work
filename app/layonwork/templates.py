@@ -49,14 +49,14 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
     nav = ""
     if papel == "empresa":
         nav = _nav([("/empresa", "Início"), ("/empresa/diarias", "Minhas diárias"),
-                    ("/empresa/prioritarios", "Prioritários"),
+                    ("/empresa/historico", "Histórico"),
                     ("/empresa/configuracoes", "Empresa"),
                     ("/notificacoes", "Avisos")], nao_lidas)
     elif papel == "freelancer":
         nav = _nav([("/freelancer", "Início"), ("/diarias", "Encontrar diárias"),
                     ("/minhas-diarias", "Minhas diárias"),
-                    ("/notificacoes", "Avisos"),
-                    ("/perfil", "Perfil")], nao_lidas)
+                    ("/historico", "Histórico"),
+                    ("/notificacoes", "Avisos")], nao_lidas)
     elif papel == "admin":
         nav = _nav([("/admin", "Administração")])
     conta = ""
@@ -387,6 +387,41 @@ def form_login():
 </form>"""
 
 
+PRAZOS_PAGAMENTO = [(0, "No mesmo dia"), (1, "Em até 1 dia"),
+                    (3, "Em até 3 dias"), (7, "Em até 7 dias"),
+                    (15, "Em até 15 dias"), (30, "Em até 30 dias")]
+
+
+def rotulo_prazo(dias):
+    dias = int(dias or 0)
+    if dias == 0:
+        return "no mesmo dia"
+    if dias == 1:
+        return "em até 1 dia"
+    return f"em até {dias} dias"
+
+
+def prazo_pagamento_html(d):
+    """Linha visível do prazo — critério de decisão do freelancer."""
+    dias = int(d.get("prazo_pagamento_dias") or 0)
+    classe = "badge ok" if dias == 0 else "badge destaque"
+    return (f'<p class="meta pagamento-prazo">💸 Pagamento: '
+            f'<span class="{classe}">{rotulo_prazo(dias)}</span></p>')
+
+
+def badge_pagamento(pagamento):
+    """Selo do status do tempo até receber/pagar, com atraso em destaque."""
+    if not pagamento:
+        return ""
+    classes = {"atrasado": "alerta", "vence_hoje": "destaque",
+               "a_receber": "destaque", "pago": "ok", "recebido": "ok",
+               "ausente": "alerta"}
+    classe = classes.get(pagamento["estado"], "neutro")
+    icone = "⚠️ " if pagamento["estado"] == "atrasado" else "💸 "
+    return (f'<span class="badge {classe}">{icone}'
+            f'{esc(pagamento["texto"])}</span>')
+
+
 def badge_fase(fase):
     rotulo, classe = FASES.get(fase, (fase, "neutro"))
     return f'<span class="badge {classe}">{esc(rotulo)}</span>'
@@ -399,6 +434,7 @@ def card_diaria_empresa(d):
   <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>{badge_fase(d['fase'])}</div>
   <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['termino'])} ·
   {dinheiro(d['valor_centavos'])} · {esc(d['cidade'])}</p>
+  {prazo_pagamento_html(d)}
   <p class="meta">Vagas {c['confirmados']}/{d['vagas']} confirmadas ·
   {c['interessados']} aguardando · prioritários {dt_br(d['libera_prioritarios_em'])} ·
   geral {dt_br(d['libera_geral_em']) if d['libera_geral_em'] else 'não abre'}</p>
@@ -409,6 +445,13 @@ def card_diaria_empresa(d):
 def form_diaria(acao, categorias, token, d=None, titulo="Publicar diária"):
     d = d or {}
     valor = f"{d['valor_centavos'] / 100:.2f}".replace(".", ",") if d.get("valor_centavos") is not None else ""
+    prazo_atual = d.get("prazo_pagamento_dias")
+    prazo_atual = 0 if prazo_atual is None else int(prazo_atual)
+    opcoes_prazo = "".join(
+        f'<option value="{dias}"{" selected" if dias == prazo_atual else ""}>'
+        f'{rotulo}</option>' for dias, rotulo in PRAZOS_PAGAMENTO)
+    personalizado = ("" if prazo_atual in dict(PRAZOS_PAGAMENTO)
+                     else str(prazo_atual))
     return f"""
 <h1>{esc(titulo)}</h1>
 <form method="post" action="{acao}" class="cartao form">
@@ -426,6 +469,16 @@ def form_diaria(acao, categorias, token, d=None, titulo="Publicar diária"):
            obrigatorio=True, min="1")}
     {campo("Cidade", "cidade", d.get("cidade", ""), obrigatorio=True)}
   </div>
+  <fieldset><legend>💸 Prazo de pagamento</legend>
+    <label class="campo"><span>Em quanto tempo o pagamento é efetuado? *</span>
+      <select name="prazo_pagamento_dias" required>{opcoes_prazo}</select>
+      <small>Contado a partir da data da diária. O freelancer vê esse
+      prazo no card da vaga, antes de clicar EU VOU.</small></label>
+    {campo("Outro prazo (dias) — só se não for uma opção acima",
+           "prazo_pagamento_personalizado", personalizado, tipo="number",
+           min="0", max="90", inputmode="numeric",
+           placeholder="Ex.: 5")}
+  </fieldset>
   {campo("Local", "local", d.get("local", ""), placeholder="Bairro / endereço de referência")}
   <label class="campo"><span>Descrição</span>
   <textarea name="descricao" rows="3">{esc(d.get("descricao", ""))}</textarea></label>
@@ -464,6 +517,7 @@ def card_diaria_freelancer(d, token, bloqueado_ate=None):
   · {esc(d['categoria'])}</p>
   <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['termino'])} ·
   {esc(d['cidade'])}{(' · ' + esc(d['local'])) if d['local'] else ''}</p>
+  {prazo_pagamento_html(d)}
   <p class="meta">{d['vagas_restantes']} vaga(s) restante(s) de {d['vagas']}</p>
   {f'<details><summary>Detalhes da diária</summary><p>{esc(d["descricao"])}</p></details>' if d['descricao'] else ''}
   <div class="diaria-acoes">{selo}{acao}</div>
@@ -618,6 +672,7 @@ def pagina_presenca(estado, token):
           <p class="meta">{reputacao(c.get('freelancer_reputacao_media'),
               c.get('freelancer_reputacao_qtd'))} ·
           {esc(c['freelancer_telefone'])} · {esc(c['freelancer_cidade'])}</p>
+          <p>{badge_pagamento(c.get("pagamento")) if fechada else ""}</p>
           <div class="presenca-acoes">{botoes}{pagamento}</div>
         </article>"""
     if not estado["abriu"]:
@@ -670,6 +725,7 @@ def pagina_presenca(estado, token):
 <p class="meta"><strong>{esc(diaria['funcao'])}</strong> ·
 {data_br(diaria['data'])} · {hora(diaria['inicio'])}–{hora(diaria['termino'])} ·
 {dinheiro(diaria['valor_centavos'])} por presente</p>
+{prazo_pagamento_html(diaria)}
 {corpo_lista}
 {linhas or '<p class="vazio">Nenhum freelancer confirmado nesta diária.</p>'}
 {acao_fechar}"""
@@ -685,21 +741,52 @@ def pagina_financeiro_empresa(financeiro):
           <p class="meta">{data_br(d['data'])} · {d['presentes']} presente(s) ·
           {d['ausentes']} ausente(s) · lista fechada em
           {data_br(d['fechada_em'])}</p>
+          {prazo_pagamento_html(d)}
+          <p>{badge_pagamento(d.get("pagamento"))}</p>
           <p class="meta">A pagar: <strong>{dinheiro(d['a_pagar_centavos'])}</strong> ·
           Pago: <strong>{dinheiro(d['pago_centavos'])}</strong></p>
           <a class="btn btn-claro btn-mini"
              href="/empresa/diarias/{d['id']}/presenca">Ver lista e pagamentos</a>
         </article>"""
+    pendentes = ""
+    for p in financeiro.get("pendentes", []):
+        pendentes += f"""<article class="cartao pessoa">
+          <div class="diaria-topo"><h3>{esc(p['freelancer_nome'])}</h3>
+          <span class="valor">{dinheiro(p['valor_centavos'])}</span></div>
+          <p class="meta">{esc(p['funcao'])} · {data_br(p['data'])} ·
+          pagamento {rotulo_prazo(p.get("prazo_pagamento_dias"))}</p>
+          <p>{badge_pagamento(p.get("pagamento"))}</p>
+          <a class="btn btn-claro btn-mini"
+             href="/empresa/diarias/{p['diaria_id']}/presenca">Pagar / ver lista</a>
+        </article>"""
+    alerta = ""
+    if t.get("atrasados_qtd"):
+        alerta = f"""<div class="flash erro" role="alert">⚠️
+          <strong>{t['atrasados_qtd']} pagamento(s) atrasado(s)</strong>
+          somando {dinheiro(t['atrasados_centavos'])} — pague para manter
+          sua reputação com os freelancers.</div>"""
+    elif t.get("vencendo_hoje_qtd"):
+        alerta = f"""<div class="flash atencao" role="alert">💸
+          <strong>{t['vencendo_hoje_qtd']} pagamento(s) vence(m) hoje</strong>
+          somando {dinheiro(t['vencendo_hoje_centavos'])}.</div>"""
     return f"""
 <h1>Financeiro</h1>
-<p class="meta">Contabilidade das listas de presença fechadas. O Layon Work
-registra — o pagamento em si é direto entre empresa e freelancer.</p>
+<p class="meta">Contabilidade das listas de presença fechadas, com o prazo
+de pagamento anunciado em cada diária. O Layon Work registra — o
+pagamento em si é direto entre empresa e freelancer.</p>
+{alerta}
 <div class="numeros">
   <div><strong>{dinheiro(t['a_pagar_centavos'])}</strong><span>a pagar</span></div>
+  <div><strong>{dinheiro(t.get('vencendo_hoje_centavos', 0))}</strong>
+  <span>vencendo hoje ({t.get('vencendo_hoje_qtd', 0)})</span></div>
+  <div><strong>{dinheiro(t.get('atrasados_centavos', 0))}</strong>
+  <span>atrasado ({t.get('atrasados_qtd', 0)})</span></div>
   <div><strong>{dinheiro(t['pago_centavos'])}</strong><span>já pago</span></div>
   <div><strong>{t['presencas']}</strong><span>presenças</span></div>
   <div><strong>{t['ausencias']}</strong><span>ausências</span></div>
 </div>
+<h2>Pagamentos pendentes por freelancer</h2>
+{pendentes or '<p class="vazio">Nenhum pagamento pendente. 🎉</p>'}
 <h2>Diárias com lista fechada</h2>
 {linhas or '<p class="vazio">Nenhuma lista fechada ainda. Feche a lista de presença de uma diária para gerar a conta aqui.</p>'}"""
 
@@ -761,6 +848,9 @@ def _kpi(chave, rotulo, valor, formato="inteiro", detalhe="", variacao=None,
     elif formato == "nota":
         exibido = ("—" if valor is None
                    else f"{float(valor):.2f}".replace(".", ",") + " ★")
+    elif formato == "dias":
+        exibido = ("—" if valor is None
+                   else f"{float(valor):.1f}".replace(".", ",") + " dias")
     else:
         exibido = numero(valor)
     bruto = "" if valor is None else valor
@@ -858,6 +948,189 @@ _ICONES_ATIVIDADE = {"cadastro": "👋", "diaria": "📋", "eu_vou": "🙋",
                      "presenca": "🧾", "bloqueio": "⛔"}
 
 
+# ---------------------------------------------------------------- histórico
+
+def _filtro_historico(acao, periodo_dias, busca, rotulo_busca):
+    opcoes = ""
+    for dias, rotulo in ((0, "Tudo"), (30, "Últimos 30 dias"),
+                         (90, "Últimos 90 dias"), (365, "Último ano")):
+        sel = " selected" if int(periodo_dias or 0) == dias else ""
+        opcoes += f'<option value="{dias}"{sel}>{rotulo}</option>'
+    return f"""<form method="get" action="{acao}" class="cartao form filtro-historico">
+  <label class="campo"><span>Período</span>
+  <select name="periodo">{opcoes}</select></label>
+  <label class="campo"><span>{esc(rotulo_busca)}</span>
+  <input type="search" name="busca" value="{esc(busca or '')}"
+    placeholder="Nome…"></label>
+  <button class="btn btn-mini" type="submit">Filtrar</button>
+</form>"""
+
+
+def _avaliacoes_historico(item, rotulo_dada, rotulo_recebida):
+    partes = []
+    if item.get("avaliacao_dada"):
+        partes.append(f"{rotulo_dada} {estrelas(item['avaliacao_dada'])}")
+    if item.get("avaliacao_recebida"):
+        partes.append(
+            f"{rotulo_recebida} {estrelas(item['avaliacao_recebida'])}")
+    return ("<p class=\"meta\">" + " · ".join(partes) + "</p>"
+            if partes else "")
+
+
+def pagina_historico_empresa(historico, link_freelancer="/empresa/historico/freelancer/{}"):
+    """Quem trabalhou em cada dia + diárias publicadas + totais."""
+    t = historico["totais"]
+    resumo = f"""<section class="numeros">
+      <div ><strong>{t['diarias_publicadas']}</strong><span>diárias publicadas</span></div>
+      <div ><strong>{t['mao_de_obra']}</strong><span>mão de obra contratada</span></div>
+      <div ><strong>{t['presencas']}</strong><span>presenças</span></div>
+      <div ><strong>{t['faltas']}</strong><span>faltas</span></div>
+      <div ><strong>{dinheiro(t['pago_centavos'])}</strong><span>pago</span></div>
+      <div ><strong>{dinheiro(t['a_pagar_centavos'])}</strong><span>a pagar</span></div>
+    </section>"""
+    dias_html = ""
+    for grupo in historico["dias"]:
+        itens = ""
+        for item in grupo["itens"]:
+            foto = avatar(item["freelancer_nome"], item["freelancer_id"],
+                          "foto", item.get("freelancer_tem_imagem"),
+                          item.get("freelancer_imagem_em"),
+                          classe="avatar avatar-mini")
+            itens += f"""<article class="cartao pessoa historico-item">
+              <h3>{foto} <a href="{link_freelancer.format(item['freelancer_id'])}">{esc(item['freelancer_nome'])}</a>
+              {badge_presenca(item['presenca_status'])}</h3>
+              <p class="meta">{esc(item['funcao'])} · {hora(item['inicio'])}–{hora(item['fim'])} ·
+              {dinheiro(item['valor_centavos'])}</p>
+              <p>{prazo_pagamento_html(item)} {badge_pagamento(item.get('pagamento'))}</p>
+              {_avaliacoes_historico(item, "Você avaliou", "Ele avaliou você")}
+            </article>"""
+        dias_html += f"""<section class="historico-dia">
+          <h2>📅 {data_br(grupo['data'])} <span class="meta">
+          {grupo['presentes']} presente(s) · {grupo['ausentes']} falta(s) ·
+          {dinheiro(grupo['total_centavos'])}</span></h2>{itens}</section>"""
+    if not dias_html:
+        dias_html = ('<p class="vazio">Nenhuma lista de presença fechada '
+                     'neste período ainda. Quando você fechar a presença '
+                     'de uma diária, quem trabalhou aparece aqui por dia.</p>')
+    diarias_html = ""
+    for d in historico["diarias"]:
+        diarias_html += f"""<article class="cartao">
+          <h3>{esc(d['funcao'])} <span class="badge neutro">{esc(d['status'])}</span></h3>
+          <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['fim'])} ·
+          {dinheiro(d['valor_centavos'])} · {d['confirmados']}/{d['vagas']} confirmado(s) ·
+          {d['presentes']} presente(s) · {d['ausentes']} falta(s)</p>
+          <p>{prazo_pagamento_html(d)}</p></article>"""
+    return f"""<h1>Histórico da empresa</h1>
+    <p class="meta">Quem trabalhou em cada dia, com valor, prazo e status
+    do pagamento. Toque num nome para ver o histórico dele com você.</p>
+    {resumo}
+    {_filtro_historico("/empresa/historico", historico["periodo_dias"], historico["busca"], "Buscar freelancer")}
+    {dias_html}
+    <h2>Diárias publicadas</h2>
+    {diarias_html or '<p class="vazio">Nenhuma diária publicada ainda.</p>'}"""
+
+
+def pagina_historico_freelancer(historico):
+    """Histórico completo do freelancer + faltas/bloqueios + totais."""
+    t = historico["totais"]
+    comparecimento = (f"{t['comparecimento_pct']}%"
+                      if t["comparecimento_pct"] is not None else "—")
+    resumo = f"""<section class="numeros">
+      <div ><strong>{t['presencas']}</strong><span>diárias feitas</span></div>
+      <div ><strong>{dinheiro(t['recebido_centavos'])}</strong><span>recebido</span></div>
+      <div ><strong>{dinheiro(t['a_receber_centavos'])}</strong><span>a receber</span></div>
+      <div ><strong>{comparecimento}</strong><span>comparecimento</span></div>
+      <div ><strong>{t['confirmacoes']}</strong><span>confirmações</span></div>
+      <div ><strong>{t['faltas']}</strong><span>faltas</span></div>
+    </section>"""
+    itens = ""
+    for item in historico["itens"]:
+        logo = avatar(item["empresa_nome"], item["empresa_id"], "logo",
+                      item.get("empresa_tem_imagem"),
+                      item.get("empresa_imagem_em"),
+                      classe="avatar avatar-mini")
+        presenca = (badge_presenca(item["presenca_status"])
+                    if item.get("presenca_status") else
+                    f'<span class="badge neutro">{esc(item["interesse_status"])}</span>')
+        itens += f"""<article class="cartao historico-item">
+          <h3>{logo} {esc(item['empresa_nome'])} {presenca}</h3>
+          <p class="meta">{data_br(item['data'])} · {hora(item['inicio'])}–{hora(item['fim'])} ·
+          {esc(item['funcao'])} · {dinheiro(item['valor_centavos'])}</p>
+          <p>{prazo_pagamento_html(item)} {badge_pagamento(item.get('pagamento'))}</p>
+          {_avaliacoes_historico(item, "Você avaliou", "A empresa avaliou você")}
+        </article>"""
+    if not itens:
+        itens = ('<p class="vazio">Nenhum interesse ainda. Quando você '
+                 'clicar EU VOU numa diária, ela entra no seu histórico.</p>')
+    bloqueios = ""
+    for b in historico["bloqueios"]:
+        bloqueios += f"""<article class="cartao">
+          <p>⛔ <strong>Bloqueio por faltas</strong> <span class="meta">
+          ciclo {b['ciclo']} · {b['dias']} dias · {dt_br(b['inicio_em'])}
+          até {dt_br(b['fim_em'])}</span></p></article>"""
+    faltas = historico.get("faltas") or {}
+    aviso_faltas = ""
+    if faltas.get("faltas_recentes"):
+        aviso_faltas = (f'<p class="meta">Faltas nos últimos 30 dias: '
+                        f'<strong>{faltas["faltas_recentes"]}</strong> '
+                        f'(3 faltas bloqueiam por 7 dias, escalando).</p>')
+    return f"""<h1>Meu histórico</h1>
+    <p class="meta">Todas as diárias que você pediu, fez ou faltou, com
+    empresa, valor, prazo e status do pagamento.</p>
+    {resumo}{aviso_faltas}
+    {_filtro_historico("/historico", historico["periodo_dias"], historico["busca"], "Buscar empresa")}
+    {itens}
+    {('<h2>Bloqueios por faltas</h2>' + bloqueios) if bloqueios else ''}"""
+
+
+def pagina_historico_freelancer_na_empresa(dados):
+    """Ficha do freelancer só no contexto desta empresa."""
+    f = dados["freelancer"]
+    t = dados["totais"]
+    foto = avatar(f["nome"], f["id"], "foto", f.get("tem_imagem"),
+                  f.get("imagem_em"), classe="avatar")
+    media = dados["avaliacao"]["media"]
+    qtd = dados["avaliacao"]["qtd"]
+    itens = ""
+    for item in dados["itens"]:
+        presenca = (badge_presenca(item["presenca_status"])
+                    if item.get("presenca_status") else
+                    f'<span class="badge neutro">{esc(item["interesse_status"])}</span>')
+        itens += f"""<article class="cartao historico-item">
+          <h3>{data_br(item['data'])} · {esc(item['funcao'])} {presenca}</h3>
+          <p class="meta">{hora(item['inicio'])}–{hora(item['fim'])} ·
+          {dinheiro(item['valor_centavos'])}</p>
+          <p>{prazo_pagamento_html(item)} {badge_pagamento(item.get('pagamento'))}</p>
+          {_avaliacoes_historico(item, "Você avaliou", "Ele avaliou você")}
+        </article>"""
+    return f"""<p><a href="/empresa/historico">← Histórico da empresa</a></p>
+    <h1>{foto} {esc(f['nome'])}</h1>
+    <p class="meta">{esc(f['cidade'])} · {reputacao(media, qtd)} ·
+    histórico só nas suas diárias</p>
+    <section class="numeros">
+      <div ><strong>{t['diarias']}</strong><span>diárias com você</span></div>
+      <div ><strong>{t['presencas']}</strong><span>presenças</span></div>
+      <div ><strong>{t['faltas']}</strong><span>faltas</span></div>
+      <div ><strong>{dinheiro(t['pago_centavos'])}</strong><span>pago a ele</span></div>
+      <div ><strong>{dinheiro(t['a_pagar_centavos'])}</strong><span>a pagar</span></div>
+    </section>
+    {itens or '<p class="vazio">Sem diárias registradas.</p>'}"""
+
+
+def pagina_historico_admin(dados):
+    """Admin vê o histórico completo de um usuário."""
+    u = dados["usuario"]
+    cabecalho = f"""<p><a href="/admin">← Administração</a></p>
+    <h1>Histórico de {esc(u['nome'])}</h1>
+    <p class="meta">{esc(u['tipo'])} · {esc(u['cidade'])} · desde
+    {data_br(u['criado_em'])}{' · bloqueado' if u['bloqueado'] else ''}</p>"""
+    if u["tipo"] == "empresa":
+        return cabecalho + pagina_historico_empresa(
+            dados["historico"],
+            link_freelancer="/admin/usuarios/{}/historico")
+    return cabecalho + pagina_historico_freelancer(dados["historico"])
+
+
 def dashboard_admin(dados, saude_extra, secoes_gestao):
     """HTML completo de /admin: dashboard dinâmica + gestão em abas."""
     import json as _json
@@ -930,6 +1203,15 @@ def dashboard_admin(dados, saude_extra, secoes_gestao):
         _kpi("valor_pago_centavos", "Pago (presenças)",
              k.get("valor_pago_centavos", 0), formato="moeda",
              detalhe="marcado como pago pelas empresas"),
+        _kpi("pagamentos_atrasados_qtd", "⚠️ Pagamentos atrasados",
+             k.get("pagamentos_atrasados_qtd", 0),
+             detalhe=(f"{dinheiro(k.get('pagamentos_atrasados_centavos', 0))} "
+                      "vencidos sem pagar · "
+                      f"{numero(k.get('pagamentos_vencendo_hoje_qtd', 0))} "
+                      "vencendo hoje")),
+        _kpi("prazo_medio_dias", "Prazo médio de pagamento",
+             k.get("prazo_medio_dias"), formato="dias",
+             detalhe="média do prazo anunciado nas diárias"),
     ])
 
     funil = ""
