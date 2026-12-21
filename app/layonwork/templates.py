@@ -206,27 +206,63 @@ def form_imagem(acao_salvar, acao_remover, token, rotulo, usuario, tipo_midia):
 
 
 def landing():
+    """Intro cinematográfica (referência 21st.dev: Cinematic Landing Hero
+    #11494 — coreografia em estágios no scroll, sticky; apoio: Shape
+    Landing Hero #524, formas/cor). Implementação própria, só CSS + JS
+    leve: o conteúdo nasce visível (sem JS ou com prefers-reduced-motion
+    nada fica escondido) e o CTA está na primeira tela, sem esperar
+    animação nenhuma."""
     return """
-<section class="hero">
-  <p class="selo">Diárias de trabalho, sem complicação</p>
-  <h1>A empresa chama primeiro quem ela já confia.<br>Depois, abre pra todo mundo.</h1>
-  <p class="sub">No Layon Work a empresa publica a diária, os freelancers prioritários
-  veem primeiro e clicam <strong>EU VOU</strong>. Sobrou vaga? Abre automaticamente
-  para todos no horário definido.</p>
-  <div class="acoes">
-    <button class="btn btn-grande btn-ambar" type="button" data-instalar hidden>📲 Instalar o app no telefone</button>
-    <p class="meta" data-instalar-ios hidden>No iPhone: toque em <strong>Compartilhar</strong> e depois em <strong>Adicionar à Tela de Início</strong>.</p>
-    <a class="btn btn-grande" href="/cadastro?tipo=empresa">Sou empresa — publicar diária</a>
-    <a class="btn btn-grande btn-claro" href="/cadastro?tipo=freelancer">Sou freelancer — quero diárias</a>
+<section class="intro" data-intro aria-label="Apresentação do Layon Work">
+  <div class="intro-formas" aria-hidden="true">
+    <i class="intro-blob intro-blob-a" data-parallax="18"></i>
+    <i class="intro-blob intro-blob-b" data-parallax="-26"></i>
+    <i class="intro-anel" data-parallax="12"></i>
+    <i class="intro-grade"></i>
+  </div>
+  <div class="intro-conteudo">
+    <p class="intro-marca intro-estagio" style="--d:.05s">Layon<span>Work</span></p>
+    <p class="selo intro-estagio" style="--d:.18s">Diárias de trabalho, sem complicação</p>
+    <h1 class="intro-estagio" style="--d:.3s">Diária publicada.<br>
+    <em>Prioritários primeiro.</em></h1>
+    <p class="sub intro-estagio" style="--d:.45s">A empresa chama primeiro quem ela
+    já confia. Os freelancers prioritários veem a diária antes de todo mundo e
+    clicam <strong>EU VOU</strong>. Sobrou vaga? Abre automaticamente para todos
+    no horário definido.</p>
+    <div class="acoes intro-estagio" style="--d:.6s">
+      <a class="btn btn-grande btn-ambar" href="/cadastro?tipo=empresa">Sou empresa — publicar diária</a>
+      <a class="btn btn-grande btn-vidro" href="/cadastro?tipo=freelancer">Sou freelancer — quero diárias</a>
+    </div>
+    <p class="intro-entrar intro-estagio" style="--d:.72s">Já tem conta?
+      <a href="/login">Entrar</a></p>
+    <ul class="intro-selos intro-estagio" style="--d:.84s">
+      <li>✓ CPF validado no cadastro</li>
+      <li>★ Avaliação dos dois lados</li>
+      <li>🔔 Notificação no telefone</li>
+      <li>📲 Instala no celular, sem loja</li>
+    </ul>
+    <button class="btn btn-claro intro-instalar" type="button" data-instalar hidden>📲 Instalar o app no telefone</button>
+    <p class="meta intro-ios" data-instalar-ios hidden>No iPhone: toque em <strong>Compartilhar</strong> e depois em <strong>Adicionar à Tela de Início</strong>.</p>
+    <p class="intro-rolar" aria-hidden="true"><span></span>role para ver como funciona</p>
   </div>
 </section>
-<section class="passos">
-  <article><strong>1</strong><h3>Empresa publica</h3>
+<section class="passos" aria-label="Como funciona">
+  <article data-revelar><strong>1</strong><h3>Empresa publica</h3>
   <p>Função, data, valor, vagas e os horários de liberação. Menos de um minuto.</p></article>
-  <article><strong>2</strong><h3>Prioritários primeiro</h3>
-  <p>Quem a empresa marcou como prioritário vê e clica EU VOU antes de todo mundo.</p></article>
-  <article><strong>3</strong><h3>Abre para todos</h3>
-  <p>Se sobrar vaga, a diária abre automaticamente no horário geral. A empresa confirma quem trabalha.</p></article>
+  <article data-revelar><strong>2</strong><h3>Prioritários clicam EU VOU</h3>
+  <p>Quem a empresa marcou como prioritário vê e demonstra interesse antes de todo mundo. A empresa confirma quem trabalha.</p></article>
+  <article data-revelar><strong>3</strong><h3>Sobrou vaga, abre pra todos</h3>
+  <p>No horário geral a diária abre automaticamente. Presença marcada na lista, pagamento contabilizado e avaliação dos dois lados.</p></article>
+</section>
+<section class="intro-final" data-revelar>
+  <h2>Quem aparece, constrói reputação.</h2>
+  <p>Presença confirmada vira histórico, avaliação e prioridade nas próximas
+  diárias. Falta sem avisar conta: 3 faltas bloqueiam por uma semana, e a
+  reincidência aumenta o prazo.</p>
+  <div class="acoes">
+    <a class="btn btn-grande" href="/cadastro?tipo=empresa">Publicar minha primeira diária</a>
+    <a class="btn btn-grande btn-claro" href="/cadastro?tipo=freelancer">Quero trabalhar por diária</a>
+  </div>
 </section>"""
 
 
@@ -333,8 +369,11 @@ def form_diaria(acao, categorias, token, d=None, titulo="Publicar diária"):
 </form>"""
 
 
-def card_diaria_freelancer(d, token):
-    if d["meu_status"] in ("interessado", "confirmado"):
+def card_diaria_freelancer(d, token, bloqueado_ate=None):
+    if bloqueado_ate and d["meu_status"] not in ("interessado", "confirmado"):
+        acao = (f'<span class="badge alerta">⛔ bloqueado por faltas até '
+                f'{data_br(bloqueado_ate)}</span>')
+    elif d["meu_status"] in ("interessado", "confirmado"):
         acao = (f'<span class="badge ok">{STATUS_INTERESSE[d["meu_status"]]}</span>'
                 f'<form method="post" action="/diarias/{d["id"]}/desistir" class="inline">'
                 f'{csrf(token)}<button class="btn btn-claro" type="submit">Desistir</button></form>')
@@ -410,6 +449,188 @@ def lista_avaliacoes(avaliacoes):
           {f"<p>{esc(a['comentario'])}</p>" if a['comentario'] else ""}
         </article>"""
     return itens
+
+
+# ------------------------------------------- presença / pagamento / faltas
+
+def badge_presenca(status):
+    if status == "presente":
+        return '<span class="badge ok">✓ presente</span>'
+    if status == "ausente":
+        return '<span class="badge alerta">✗ ausente</span>'
+    return '<span class="badge neutro">sem marcação</span>'
+
+
+def aviso_bloqueio_falta(resumo):
+    """Banner do freelancer bloqueado (ou perto de bloquear)."""
+    if not resumo:
+        return ""
+    bloqueio = resumo.get("bloqueio_atual")
+    if bloqueio:
+        return f"""<div class="flash erro" role="alert">
+          ⛔ <strong>Bloqueado por faltas até {data_br(bloqueio['fim_em'])}
+          às {hora(bloqueio['fim_em'])}</strong> ({bloqueio['dias']} dias,
+          ciclo {bloqueio['ciclo']}). Nesse período você não consegue
+          clicar EU VOU nem ser confirmado em nenhuma empresa.
+          Reincidência aumenta o prazo: 7 → 14 → 30 → 60 → 90 dias.</div>"""
+    if resumo.get("faltas_ciclo"):
+        return f"""<div class="flash atencao" role="alert">
+          ⚠️ Você tem <strong>{resumo['faltas_ciclo']} falta(s)</strong>
+          neste ciclo. Com {resumo['faltas_para_bloqueio']} faltas, o
+          bloqueio é de {resumo['proxima_duracao_dias']} dias em todas
+          as empresas. Desistir avisando antes do início não conta
+          como falta.</div>"""
+    return ""
+
+
+def resumo_presenca_html(resumo):
+    if not resumo:
+        return ""
+    taxa = resumo.get("taxa_comparecimento")
+    taxa_txt = (f"{taxa:.1f}".replace(".", ",") + "%"
+                if taxa is not None else "—")
+    return f"""<div class="numeros numeros-presenca">
+      <div><strong>{resumo['presencas']}</strong><span>presenças</span></div>
+      <div><strong>{resumo['faltas_total']}</strong><span>faltas no histórico</span></div>
+      <div><strong>{taxa_txt}</strong><span>comparecimento</span></div>
+      <div><strong>{resumo['faltas_ciclo']}/{resumo['faltas_para_bloqueio']}</strong>
+      <span>faltas p/ bloqueio de {resumo['proxima_duracao_dias']} dias</span></div>
+    </div>"""
+
+
+def pagina_presenca(estado, token):
+    """Lista de presença da empresa: marcar todos e fechar gera a conta."""
+    diaria = estado["diaria"]
+    fechada = estado["fechada"]
+    linhas = ""
+    for c in estado["confirmados"]:
+        botoes = ""
+        if not fechada and estado["abriu"]:
+            for valor, rotulo, classe in (
+                    ("presente", "✓ Foi", "btn"),
+                    ("ausente", "✗ Não foi", "btn btn-perigo")):
+                marcado = c["presenca_status"] == valor
+                botoes += f"""
+                <form method="post" class="inline"
+                      action="/empresa/diarias/{diaria['id']}/presenca/marcar">
+                  {csrf(token)}
+                  <input type="hidden" name="freelancer_id"
+                         value="{c['freelancer_id']}">
+                  <input type="hidden" name="status" value="{valor}">
+                  <button class="{classe} btn-mini{' presenca-marcada' if marcado else ''}"
+                          type="submit" aria-pressed="{str(marcado).lower()}">
+                    {rotulo}</button>
+                </form>"""
+        pagamento = ""
+        if fechada and c["presenca_status"] == "presente":
+            if c["pago_em"]:
+                pagamento = ('<span class="badge ok">pago em '
+                             f"{data_br(c['pago_em'])}</span>")
+                if c["recebimento_confirmado_em"]:
+                    pagamento += (' <span class="badge neutro">recebimento '
+                                  'confirmado</span>')
+            else:
+                pagamento = f"""
+                <form method="post" class="inline"
+                      action="/empresa/diarias/{diaria['id']}/presenca/pagar">
+                  {csrf(token)}
+                  <input type="hidden" name="freelancer_id"
+                         value="{c['freelancer_id']}">
+                  <button class="btn btn-mini btn-ambar" type="submit">
+                    Marcar {dinheiro(diaria['valor_centavos'])} como pago</button>
+                </form>"""
+        linhas += f"""<article class="cartao pessoa presenca-linha">
+          <h3 class="com-avatar">{avatar(c['freelancer_nome'],
+              c['freelancer_id'], "foto", c.get("freelancer_tem_foto"),
+              c.get("freelancer_foto_em"))}
+          {esc(c['freelancer_nome'])} {badge_presenca(c['presenca_status'])}</h3>
+          <p class="meta">{reputacao(c.get('freelancer_reputacao_media'),
+              c.get('freelancer_reputacao_qtd'))} ·
+          {esc(c['freelancer_telefone'])} · {esc(c['freelancer_cidade'])}</p>
+          <div class="presenca-acoes">{botoes}{pagamento}</div>
+        </article>"""
+    if not estado["abriu"]:
+        corpo_lista = f"""<p class="vazio">A lista abre no início da diária:
+          {data_br(diaria['data'])} às {hora(diaria['inicio'])}. Volte na
+          chegada da equipe para marcar quem foi.</p>"""
+        acao_fechar = ""
+    elif fechada:
+        lista = estado["lista"]
+        a_pagar = sum(diaria["valor_centavos"] for c in estado["confirmados"]
+                      if c["presenca_status"] == "presente" and not c["pago_em"])
+        corpo_lista = f"""<div class="flash ok">Lista fechada em
+          {dt_br(lista['fechada_em'])} · {estado['presentes']} presente(s) ·
+          {estado['ausentes']} ausente(s) · total da diária
+          <strong>{dinheiro(estado['total_centavos'])}</strong>
+          {'· falta pagar ' + dinheiro(a_pagar) if a_pagar else '· tudo pago'}
+          </div>"""
+        acao_fechar = ""
+        if a_pagar:
+            acao_fechar = f"""
+            <form method="post"
+                  action="/empresa/diarias/{diaria['id']}/presenca/pagar">
+              {csrf(token)}
+              <button class="btn btn-grande btn-ambar" type="submit">
+                Marcar todos como pagos ({dinheiro(a_pagar)})</button>
+            </form>"""
+    else:
+        faltam = estado["faltam_marcar"]
+        corpo_lista = f"""<p class="meta" data-presenca-progresso>
+          {estado['marcados']} de {estado['total_confirmados']} marcado(s)
+          {'— pode fechar a lista.' if not faltam else
+           f'— faltam {faltam}. Todos precisam estar pontuados '
+           '(presente ou ausente) para fechar.'}</p>
+          <div class="progresso"><i style="width:{
+              round(100 * estado['marcados'] / estado['total_confirmados'])
+              if estado['total_confirmados'] else 0}%"></i></div>"""
+        acao_fechar = f"""
+        <form method="post"
+              action="/empresa/diarias/{diaria['id']}/presenca/fechar"
+              onsubmit="return confirm('Fechar a lista? Gera a conta do pagamento e as faltas entram no histórico. Depois, só a administração corrige.')">
+          {csrf(token)}
+          <button class="btn btn-grande" type="submit"
+                  {'disabled' if faltam or not estado['total_confirmados'] else ''}>
+            Fechar lista e gerar pagamento
+            ({dinheiro(estado['total_centavos'])})</button>
+        </form>"""
+    return f"""
+<p><a href="/empresa/diarias/{diaria['id']}">← Voltar para a diária</a></p>
+<h1>Lista de presença</h1>
+<p class="meta"><strong>{esc(diaria['funcao'])}</strong> ·
+{data_br(diaria['data'])} · {hora(diaria['inicio'])}–{hora(diaria['termino'])} ·
+{dinheiro(diaria['valor_centavos'])} por presente</p>
+{corpo_lista}
+{linhas or '<p class="vazio">Nenhum freelancer confirmado nesta diária.</p>'}
+{acao_fechar}"""
+
+
+def pagina_financeiro_empresa(financeiro):
+    t = financeiro["totais"]
+    linhas = ""
+    for d in financeiro["diarias"]:
+        linhas += f"""<article class="cartao">
+          <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
+          <span class="valor">{dinheiro(d['total_centavos'])}</span></div>
+          <p class="meta">{data_br(d['data'])} · {d['presentes']} presente(s) ·
+          {d['ausentes']} ausente(s) · lista fechada em
+          {data_br(d['fechada_em'])}</p>
+          <p class="meta">A pagar: <strong>{dinheiro(d['a_pagar_centavos'])}</strong> ·
+          Pago: <strong>{dinheiro(d['pago_centavos'])}</strong></p>
+          <a class="btn btn-claro btn-mini"
+             href="/empresa/diarias/{d['id']}/presenca">Ver lista e pagamentos</a>
+        </article>"""
+    return f"""
+<h1>Financeiro</h1>
+<p class="meta">Contabilidade das listas de presença fechadas. O Layon Work
+registra — o pagamento em si é direto entre empresa e freelancer.</p>
+<div class="numeros">
+  <div><strong>{dinheiro(t['a_pagar_centavos'])}</strong><span>a pagar</span></div>
+  <div><strong>{dinheiro(t['pago_centavos'])}</strong><span>já pago</span></div>
+  <div><strong>{t['presencas']}</strong><span>presenças</span></div>
+  <div><strong>{t['ausencias']}</strong><span>ausências</span></div>
+</div>
+<h2>Diárias com lista fechada</h2>
+{linhas or '<p class="vazio">Nenhuma lista fechada ainda. Feche a lista de presença de uma diária para gerar a conta aqui.</p>'}"""
 
 
 def bloco_notificacoes_telefone():
@@ -562,7 +783,8 @@ def _ranking(itens, tipo):
 
 
 _ICONES_ATIVIDADE = {"cadastro": "👋", "diaria": "📋", "eu_vou": "🙋",
-                     "confirmacao": "✅", "avaliacao": "⭐"}
+                     "confirmacao": "✅", "avaliacao": "⭐",
+                     "presenca": "🧾", "bloqueio": "⛔"}
 
 
 def dashboard_admin(dados, saude_extra, secoes_gestao):
@@ -617,6 +839,26 @@ def dashboard_admin(dados, saude_extra, secoes_gestao):
         _kpi("avaliacao_media", "Avaliação média", k["avaliacao_media"],
              formato="nota",
              detalhe=f"{numero(k['avaliacoes_qtd'])} avaliação(ões) visíveis"),
+        _kpi("presencas", "Presenças confirmadas", k.get("presencas", 0),
+             detalhe=f"{numero(k.get('ausencias', 0))} ausência(s) em "
+                     "listas fechadas"),
+        _kpi("taxa_comparecimento", "Comparecimento",
+             k.get("taxa_comparecimento", 0), formato="percentual",
+             detalhe="presentes ÷ marcados em listas fechadas"),
+        _kpi("bloqueados_falta_agora", "Bloqueados por faltas agora",
+             k.get("bloqueados_falta_agora", 0),
+             detalhe=f"{numero(k.get('bloqueios_falta_total', 0))} "
+                     "bloqueio(s) no histórico"),
+        _kpi("listas_pendentes", "Listas de presença pendentes",
+             k.get("listas_pendentes", 0),
+             detalhe=f"{numero(k.get('listas_fechadas', 0))} lista(s) "
+                     "já fechada(s)"),
+        _kpi("valor_a_pagar_centavos", "A pagar (presenças)",
+             k.get("valor_a_pagar_centavos", 0), formato="moeda",
+             detalhe="listas fechadas aguardando pagamento"),
+        _kpi("valor_pago_centavos", "Pago (presenças)",
+             k.get("valor_pago_centavos", 0), formato="moeda",
+             detalhe="marcado como pago pelas empresas"),
     ])
 
     funil = ""
@@ -754,6 +996,7 @@ def dashboard_admin(dados, saude_extra, secoes_gestao):
   <button type="button" class="ativo" data-dash-aba="usuarios">Usuários</button>
   <button type="button" data-dash-aba="diarias">Diárias recentes</button>
   <button type="button" data-dash-aba="avaliacoes">Avaliações</button>
+  <button type="button" data-dash-aba="presencas">Presenças e bloqueios</button>
   <button type="button" data-dash-aba="categorias">Categorias</button>
 </nav>
 {secoes_gestao}"""

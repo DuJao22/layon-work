@@ -601,6 +601,540 @@ def listar_prioritarios(db, empresa_id):
         "WHERE p.empresa_id = ? ORDER BY p.nome, p.telefone", (empresa_id,))
 
 
+# ------------------------------------------- presença, pagamento, faltas
+# Regras (pedido de João): a empresa marca presente/ausente de TODOS os
+# confirmados e só fecha a lista completa; fechar gera a contabilidade
+# (presente = valor da diária, ausente = R$ 0). Três ausências em listas
+# fechadas bloqueiam o freelancer em TODAS as empresas, progressivo:
+# 1º ciclo 7 dias, 2º 14, 3º 30, 4º 60, 5º em diante 90. Desistência
+# avisada antes do início nunca é falta (só confirmado em lista fechada
+# conta). Falta que já gerou bloqueio fica ligada a ele (bloqueio_id) e
+# não gera outro sozinha; a contagem recomeça após cumprir o bloqueio,
+# com o histórico total sempre visível.
+
+FALTAS_PARA_BLOQUEIO = 3
+DURACOES_BLOQUEIO_DIAS = (7, 14, 30, 60, 90)
+
+
+def duracao_bloqueio(ciclo):
+    return DURACOES_BLOQUEIO_DIAS[min(max(ciclo, 1),
+                                      len(DURACOES_BLOQUEIO_DIAS)) - 1]
+
+
+def bloqueio_vigente(db, freelancer_id, momento=None):
+    """Bloqueio por faltas valendo agora (ou None)."""
+    momento = momento or agora()
+    linhas = db.query(
+        "SELECT * FROM bloqueios_falta WHERE freelancer_id = ? "
+        "AND desbloqueado_em IS NULL AND inicio_em <= ? AND fim_em > ? "
+        "ORDER BY fim_em DESC LIMIT 1",
+        (freelancer_id, fmt_dt(momento), fmt_dt(momento)))
+    return linhas[0] if linhas else None
+
+
+def _data_curta(iso):
+    return f"{iso[8:10]}/{iso[5:7]}/{iso[:4]}" if iso else ""
+
+
+def garantir_sem_bloqueio_falta(db, freelancer_id, momento=None):
+    bloqueio = bloqueio_vigente(db, freelancer_id, momento)
+    if bloqueio:
+        raise Erro(
+            "você está bloqueado por faltas até "
+            f"{_data_curta(bloqueio['fim_em'])} às {bloqueio['fim_em'][11:16]} "
+            f"({bloqueio['dias']} dias, ciclo {bloqueio['ciclo']}) — "
+            "nesse período não dá para clicar EU VOU nem ser confirmado "
+            "em nenhuma empresa")
+    return None
+
+
+def resumo_faltas(db, freelancer_id, momento=None):
+    """Histórico de presença do freelancer em listas fechadas."""
+    momento = momento or agora()
+    linha = db.query(
+        "SELECT "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente') AS presencas, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'ausente') AS faltas_total, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'ausente' AND p.bloqueio_id IS NULL) "
+        "  AS faltas_ciclo, "
+        "(SELECT COUNT(*) FROM bloqueios_falta WHERE freelancer_id = ?) "
+        "  AS bloqueios_total",
+        (freelancer_id, freelancer_id, freelancer_id, freelancer_id))[0]
+    bloqueio = bloqueio_vigente(db, freelancer_id, momento)
+    proximo_ciclo = linha["bloqueios_total"] + 1
+    total_marcado = linha["presencas"] + linha["faltas_total"]
+    return {
+        "presencas": linha["presencas"],
+        "faltas_total": linha["faltas_total"],
+        "faltas_ciclo": linha["faltas_ciclo"],
+        "faltas_para_bloqueio": FALTAS_PARA_BLOQUEIO,
+        "bloqueios_total": linha["bloqueios_total"],
+        "bloqueio_atual": bloqueio,
+        "proximo_ciclo": proximo_ciclo,
+        "proxima_duracao_dias": duracao_bloqueio(proximo_ciclo),
+        "taxa_comparecimento": (round(100.0 * linha["presencas"]
+                                       / total_marcado, 1)
+                                 if total_marcado else None),
+    }
+
+
+def _avaliar_bloqueio_faltas(db, freelancer_id, momento=None):
+    """Gera bloqueio(s) se houver 3+ faltas ainda não contabilizadas.
+
+    Cada bloqueio consome as 3 faltas mais antigas (liga bloqueio_id).
+    Se já houver bloqueio vigente/futuro, o novo começa quando o atual
+    termina (empilha, nunca sobrepõe nem encurta). Retorna os bloqueios
+    criados (para notificação/push de quem chamou)."""
+    momento = momento or agora()
+    criados = []
+    while True:
+        faltas = db.query(
+            "SELECT p.id FROM presencas p "
+            "JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+            "WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+            "AND p.status = 'ausente' AND p.bloqueio_id IS NULL "
+            "ORDER BY p.id LIMIT ?",
+            (freelancer_id, FALTAS_PARA_BLOQUEIO))
+        if len(faltas) < FALTAS_PARA_BLOQUEIO:
+            return criados
+        ciclo = db.query(
+            "SELECT COUNT(*) AS n FROM bloqueios_falta "
+            "WHERE freelancer_id = ?", (freelancer_id,))[0]["n"] + 1
+        dias = duracao_bloqueio(ciclo)
+        ultimo_fim = db.query(
+            "SELECT MAX(fim_em) AS fim FROM bloqueios_falta "
+            "WHERE freelancer_id = ? AND desbloqueado_em IS NULL "
+            "AND fim_em > ?", (freelancer_id, fmt_dt(momento)))[0]["fim"]
+        inicio = max(momento, parse_dt(ultimo_fim)) if ultimo_fim else momento
+        fim = inicio + timedelta(days=dias)
+        _, bloqueio_id = db.execute(
+            "INSERT INTO bloqueios_falta (freelancer_id, ciclo, dias, faltas, "
+            "inicio_em, fim_em, criado_em) VALUES (?,?,?,?,?,?,?)",
+            (freelancer_id, ciclo, dias, FALTAS_PARA_BLOQUEIO,
+             fmt_dt(inicio), fmt_dt(fim), fmt_dt(momento)))
+        for falta in faltas:
+            db.execute("UPDATE presencas SET bloqueio_id = ? WHERE id = ?",
+                       (bloqueio_id, falta["id"]))
+        notificar(
+            db, freelancer_id, "bloqueio_faltas",
+            f"Bloqueado por faltas por {dias} dias",
+            f"Você faltou {FALTAS_PARA_BLOQUEIO} vezes em diárias "
+            f"confirmadas (ciclo {ciclo}). Até {_data_curta(fmt_dt(fim))} "
+            f"às {fmt_dt(fim)[11:16]} não dá para clicar EU VOU nem ser "
+            "confirmado em nenhuma empresa. Reincidência aumenta o prazo: "
+            "7 → 14 → 30 → 60 → 90 dias.")
+        auditar(db, "sistema", "bloqueio_faltas",
+                f"freelancer={freelancer_id} ciclo={ciclo} dias={dias}")
+        criados.append({"id": bloqueio_id, "ciclo": ciclo, "dias": dias,
+                        "inicio_em": fmt_dt(inicio), "fim_em": fmt_dt(fim)})
+
+
+def desbloquear_falta_admin(db, bloqueio_id, momento=None):
+    momento = momento or agora()
+    linhas = db.query("SELECT * FROM bloqueios_falta WHERE id = ?",
+                      (bloqueio_id,))
+    if not linhas:
+        raise Erro("bloqueio não encontrado")
+    bloqueio = linhas[0]
+    if bloqueio["desbloqueado_em"]:
+        raise Erro("esse bloqueio já foi desbloqueado")
+    db.execute(
+        "UPDATE bloqueios_falta SET desbloqueado_em = ?, "
+        "desbloqueado_por = 'admin' WHERE id = ?",
+        (fmt_dt(momento), bloqueio_id))
+    # As faltas daquele ciclo continuam no histórico total, mas não
+    # voltam a contar: bloqueio_id permanece ligado.
+    auditar(db, "admin", "desbloquear_faltas",
+            f"bloqueio={bloqueio_id} freelancer={bloqueio['freelancer_id']}")
+    notificar(db, bloqueio["freelancer_id"], "desbloqueio_faltas",
+              "Bloqueio por faltas removido",
+              "A administração liberou sua conta: você já pode clicar "
+              "EU VOU e ser confirmado de novo. Cuidado com novas faltas — "
+              "o próximo bloqueio é mais longo.")
+    return bloqueio
+
+
+def _garantir_lista(db, diaria_id, momento):
+    db.execute(
+        "INSERT OR IGNORE INTO listas_presenca (diaria_id, status, "
+        "criado_em, atualizado_em) VALUES (?, 'aberta', ?, ?)",
+        (diaria_id, fmt_dt(momento), fmt_dt(momento)))
+    return db.query("SELECT * FROM listas_presenca WHERE diaria_id = ?",
+                    (diaria_id,))[0]
+
+
+def _confirmados_com_presenca(db, diaria_id):
+    return db.query(
+        "SELECT i.id AS interesse_id, i.freelancer_id, "
+        "u.nome AS freelancer_nome, u.telefone AS freelancer_telefone, "
+        "u.cidade AS freelancer_cidade, "
+        "(im.usuario_id IS NOT NULL) AS freelancer_tem_foto, "
+        "im.atualizado_em AS freelancer_foto_em, "
+        "p.id AS presenca_id, p.status AS presenca_status, "
+        "p.valor_centavos AS presenca_valor_centavos, p.pago_em, "
+        "p.recebimento_confirmado_em, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "freelancer_reputacao_media").replace(
+            "reputacao_qtd", "freelancer_reputacao_qtd") + " "
+        "FROM interesses i JOIN usuarios u ON u.id = i.freelancer_id "
+        "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
+        "LEFT JOIN presencas p ON p.diaria_id = i.diaria_id "
+        "  AND p.freelancer_id = i.freelancer_id "
+        "WHERE i.diaria_id = ? AND i.status = 'confirmado' "
+        "ORDER BY u.nome", (diaria_id,))
+
+
+def lista_presenca(db, empresa_id, diaria_id, momento=None):
+    """Estado da lista: diária, confirmados com marcação e o que falta."""
+    momento = momento or agora()
+    diaria = diaria_da_empresa(db, empresa_id, diaria_id)
+    lista = db.query("SELECT * FROM listas_presenca WHERE diaria_id = ?",
+                     (diaria_id,))
+    confirmados = _confirmados_com_presenca(db, diaria_id)
+    marcados = sum(1 for c in confirmados if c["presenca_status"])
+    return {
+        "diaria": diaria,
+        "lista": lista[0] if lista else None,
+        "fechada": bool(lista and lista[0]["status"] == "fechada"),
+        "confirmados": confirmados,
+        "total_confirmados": len(confirmados),
+        "marcados": marcados,
+        "faltam_marcar": len(confirmados) - marcados,
+        "presentes": sum(1 for c in confirmados
+                         if c["presenca_status"] == "presente"),
+        "ausentes": sum(1 for c in confirmados
+                        if c["presenca_status"] == "ausente"),
+        "abriu": momento >= parse_dt(diaria["inicio"]),
+        "total_centavos": (lista[0]["total_centavos"] if lista else
+                           sum(diaria["valor_centavos"] for c in confirmados
+                               if c["presenca_status"] == "presente")),
+    }
+
+
+def marcar_presenca(db, empresa_id, diaria_id, freelancer_id, status,
+                    momento=None):
+    momento = momento or agora()
+    if status not in ("presente", "ausente"):
+        raise Erro("marque presente ou ausente")
+    diaria = diaria_da_empresa(db, empresa_id, diaria_id)
+    if diaria["status"] == "cancelada":
+        raise Erro("diária cancelada não tem lista de presença")
+    if momento < parse_dt(diaria["inicio"]):
+        raise Erro("a lista de presença abre no início da diária "
+                   f"({diaria['data'][8:10]}/{diaria['data'][5:7]} "
+                   f"às {diaria['inicio'][11:16]})")
+    lista = _garantir_lista(db, diaria_id, momento)
+    if lista["status"] == "fechada":
+        raise Erro("lista de presença já fechada — só a administração "
+                   "corrige marcação depois do fechamento")
+    confirmado = db.query(
+        "SELECT id FROM interesses WHERE diaria_id = ? AND freelancer_id = ? "
+        "AND status = 'confirmado'", (diaria_id, freelancer_id))
+    if not confirmado:
+        raise Erro("só dá para marcar presença de freelancer confirmado")
+    valor = diaria["valor_centavos"] if status == "presente" else 0
+    db.execute(
+        "INSERT INTO presencas (diaria_id, freelancer_id, status, "
+        "valor_centavos, marcado_em, marcado_por, criado_em, atualizado_em) "
+        "VALUES (?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(diaria_id, freelancer_id) DO UPDATE SET "
+        "status = excluded.status, valor_centavos = excluded.valor_centavos, "
+        "marcado_em = excluded.marcado_em, marcado_por = excluded.marcado_por, "
+        "atualizado_em = excluded.atualizado_em",
+        (diaria_id, freelancer_id, status, valor, fmt_dt(momento),
+         empresa_id, fmt_dt(momento), fmt_dt(momento)))
+    auditar(db, empresa_id, "marcar_presenca",
+            f"diaria={diaria_id} freelancer={freelancer_id} {status}")
+    return lista_presenca(db, empresa_id, diaria_id, momento)
+
+
+def fechar_lista_presenca(db, empresa_id, diaria_id, momento=None):
+    """Fecha a lista completa e gera a contabilidade do pagamento.
+
+    Regra central: se faltar alguém sem marcação, NÃO fecha.
+    Retorna totais + ids para push (presentes, ausentes, bloqueados).
+    """
+    momento = momento or agora()
+    diaria = diaria_da_empresa(db, empresa_id, diaria_id)
+    if diaria["status"] == "cancelada":
+        raise Erro("diária cancelada não tem lista de presença")
+    if momento < parse_dt(diaria["inicio"]):
+        raise Erro("a lista de presença abre no início da diária")
+    estado = lista_presenca(db, empresa_id, diaria_id, momento)
+    if estado["fechada"]:
+        raise Erro("lista de presença já está fechada")
+    if estado["total_confirmados"] == 0:
+        raise Erro("nenhum freelancer confirmado nesta diária — "
+                   "não há lista para fechar")
+    if estado["faltam_marcar"]:
+        nomes = ", ".join(c["freelancer_nome"].split()[0]
+                          for c in estado["confirmados"]
+                          if not c["presenca_status"])
+        raise Erro(
+            f"faltam marcar {estado['faltam_marcar']} de "
+            f"{estado['total_confirmados']} confirmado(s) ({nomes}) — "
+            "todos precisam estar pontuados (presente ou ausente) "
+            "para fechar a lista")
+    _garantir_lista(db, diaria_id, momento)
+    # Snapshot do valor no fechamento: presente = valor da diária, ausente 0.
+    db.execute(
+        "UPDATE presencas SET valor_centavos = CASE WHEN status='presente' "
+        "THEN ? ELSE 0 END, atualizado_em = ? WHERE diaria_id = ?",
+        (diaria["valor_centavos"], fmt_dt(momento), diaria_id))
+    total = estado["presentes"] * diaria["valor_centavos"]
+    afetadas, _ = db.execute(
+        "UPDATE listas_presenca SET status = 'fechada', "
+        "total_centavos = ?, fechada_em = ?, fechada_por = ?, "
+        "atualizado_em = ? WHERE diaria_id = ? AND status = 'aberta'",
+        (total, fmt_dt(momento), empresa_id, fmt_dt(momento), diaria_id))
+    if not afetadas:
+        raise Erro("lista de presença já está fechada")
+    auditar(db, empresa_id, "fechar_lista_presenca",
+            f"diaria={diaria_id} presentes={estado['presentes']} "
+            f"ausentes={estado['ausentes']} total_centavos={total}")
+    presentes, ausentes, bloqueados = [], [], []
+    for c in estado["confirmados"]:
+        if c["presenca_status"] == "presente":
+            presentes.append(c["freelancer_id"])
+            notificar(
+                db, c["freelancer_id"], "presenca_confirmada",
+                f"Presença confirmada: {diaria['funcao']}",
+                f"{diaria['empresa_nome']} fechou a lista e registrou "
+                f"sua presença. Valor a receber: "
+                f"R$ {diaria['valor_centavos'] / 100:.2f}.".replace(".", ","),
+                diaria_id)
+        else:
+            ausentes.append(c["freelancer_id"])
+            resumo = resumo_faltas(db, c["freelancer_id"], momento)
+            notificar(
+                db, c["freelancer_id"], "ausencia_registrada",
+                f"Ausência registrada: {diaria['funcao']}",
+                f"{diaria['empresa_nome']} fechou a lista e você foi "
+                f"marcado como ausente. Faltas neste ciclo: "
+                f"{resumo['faltas_ciclo']}/{FALTAS_PARA_BLOQUEIO} — "
+                f"{FALTAS_PARA_BLOQUEIO} faltas bloqueiam por "
+                f"{resumo['proxima_duracao_dias']} dias em todas as empresas.",
+                diaria_id)
+    for freelancer_id in ausentes:
+        if _avaliar_bloqueio_faltas(db, freelancer_id, momento):
+            bloqueados.append(freelancer_id)
+    return {"total_centavos": total, "presentes": presentes,
+            "ausentes": ausentes, "bloqueados": bloqueados,
+            "estado": lista_presenca(db, empresa_id, diaria_id, momento)}
+
+
+def corrigir_presenca_admin(db, presenca_id, novo_status, momento=None):
+    """Correção pós-fechamento, só admin, com auditoria e recálculo."""
+    momento = momento or agora()
+    if novo_status not in ("presente", "ausente"):
+        raise Erro("marque presente ou ausente")
+    linhas = db.query(
+        "SELECT p.*, d.empresa_id, d.funcao, d.valor_centavos AS valor_diaria, "
+        "u.nome AS empresa_nome FROM presencas p "
+        "JOIN diarias d ON d.id = p.diaria_id "
+        "JOIN usuarios u ON u.id = d.empresa_id WHERE p.id = ?",
+        (presenca_id,))
+    if not linhas:
+        raise Erro("presença não encontrada")
+    presenca = linhas[0]
+    if presenca["status"] == novo_status:
+        raise Erro("a marcação já está assim")
+    valor = presenca["valor_diaria"] if novo_status == "presente" else 0
+    db.execute(
+        "UPDATE presencas SET status = ?, valor_centavos = ?, "
+        "marcado_em = ?, marcado_por = NULL, pago_em = NULL, "
+        "recebimento_confirmado_em = NULL, bloqueio_id = NULL, "
+        "atualizado_em = ? WHERE id = ?",
+        (novo_status, valor, fmt_dt(momento), fmt_dt(momento), presenca_id))
+    # Recalcula o total da lista fechada a partir das presenças.
+    db.execute(
+        "UPDATE listas_presenca SET total_centavos = ("
+        "  SELECT COALESCE(SUM(valor_centavos),0) FROM presencas "
+        "  WHERE diaria_id = ?), atualizado_em = ? WHERE diaria_id = ?",
+        (presenca["diaria_id"], fmt_dt(momento), presenca["diaria_id"]))
+    auditar(db, "admin", "corrigir_presenca",
+            f"presenca={presenca_id} diaria={presenca['diaria_id']} "
+            f"freelancer={presenca['freelancer_id']} "
+            f"{presenca['status']}->{novo_status}")
+    notificar(db, presenca["freelancer_id"], "presenca_corrigida",
+              f"Presença corrigida: {presenca['funcao']}",
+              "A administração corrigiu sua marcação para "
+              + ("presente" if novo_status == "presente" else "ausente")
+              + f" na diária da {presenca['empresa_nome']}.",
+              presenca["diaria_id"])
+    # Virar ausente pode completar 3 faltas e gerar bloqueio; virar
+    # presente não desfaz bloqueio já gerado (admin desbloqueia se for
+    # o caso) — a falta corrigida sai da contagem futura.
+    bloqueios = (_avaliar_bloqueio_faltas(db, presenca["freelancer_id"],
+                                          momento)
+                 if novo_status == "ausente" else [])
+    return {"presenca": presenca, "bloqueios_criados": bloqueios}
+
+
+def marcar_pago(db, empresa_id, diaria_id, freelancer_id=None, momento=None):
+    """Empresa registra que pagou (informativo). Sem freelancer_id,
+    marca todos os presentes ainda não pagos da diária."""
+    momento = momento or agora()
+    diaria = diaria_da_empresa(db, empresa_id, diaria_id)
+    estado = lista_presenca(db, empresa_id, diaria_id, momento)
+    if not estado["fechada"]:
+        raise Erro("feche a lista de presença antes de marcar pagamento")
+    alvos = [c for c in estado["confirmados"]
+             if c["presenca_status"] == "presente" and not c["pago_em"]
+             and (freelancer_id is None
+                  or c["freelancer_id"] == freelancer_id)]
+    if not alvos:
+        raise Erro("nenhum presente aguardando marcação de pagamento")
+    for c in alvos:
+        db.execute("UPDATE presencas SET pago_em = ?, atualizado_em = ? "
+                   "WHERE id = ?",
+                   (fmt_dt(momento), fmt_dt(momento), c["presenca_id"]))
+        notificar(db, c["freelancer_id"], "pagamento_marcado",
+                  f"Pagamento marcado: {diaria['funcao']}",
+                  f"{diaria['empresa_nome']} marcou como pago o valor de "
+                  f"R$ {diaria['valor_centavos'] / 100:.2f}. "
+                  "Confirme o recebimento no app.".replace(".", ","),
+                  diaria_id)
+    auditar(db, empresa_id, "marcar_pago",
+            f"diaria={diaria_id} freelancers={len(alvos)}")
+    return [c["freelancer_id"] for c in alvos]
+
+
+def confirmar_recebimento(db, freelancer_id, diaria_id, momento=None):
+    momento = momento or agora()
+    afetadas, _ = db.execute(
+        "UPDATE presencas SET recebimento_confirmado_em = ?, "
+        "atualizado_em = ? WHERE diaria_id = ? AND freelancer_id = ? "
+        "AND status = 'presente' AND pago_em IS NOT NULL "
+        "AND recebimento_confirmado_em IS NULL",
+        (fmt_dt(momento), fmt_dt(momento), diaria_id, freelancer_id))
+    if not afetadas:
+        raise Erro("nenhum pagamento aguardando sua confirmação "
+                   "nesta diária")
+    diaria = buscar_diaria(db, diaria_id)
+    if diaria:
+        freelancer = buscar_usuario(db, freelancer_id)
+        notificar(db, diaria["empresa_id"], "recebimento_confirmado",
+                  f"Recebimento confirmado: {diaria['funcao']}",
+                  f"{freelancer['nome']} confirmou que recebeu o "
+                  "pagamento da diária.", diaria_id)
+    auditar(db, freelancer_id, "confirmar_recebimento", str(diaria_id))
+    return True
+
+
+def financeiro_empresa(db, empresa_id):
+    """Contabilidade da empresa: a pagar, pago e por diária fechada."""
+    totais = db.query(
+        "SELECT "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN diarias d ON d.id = p.diaria_id "
+        "  JOIN listas_presenca l ON l.diaria_id = d.id "
+        "  WHERE d.empresa_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente' AND p.pago_em IS NULL) "
+        "  AS a_pagar_centavos, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN diarias d ON d.id = p.diaria_id "
+        "  JOIN listas_presenca l ON l.diaria_id = d.id "
+        "  WHERE d.empresa_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente' AND p.pago_em IS NOT NULL) "
+        "  AS pago_centavos, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN diarias d ON d.id = p.diaria_id "
+        "  JOIN listas_presenca l ON l.diaria_id = d.id "
+        "  WHERE d.empresa_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente') AS presencas, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN diarias d ON d.id = p.diaria_id "
+        "  JOIN listas_presenca l ON l.diaria_id = d.id "
+        "  WHERE d.empresa_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'ausente') AS ausencias",
+        (empresa_id, empresa_id, empresa_id, empresa_id))[0]
+    diarias = db.query(
+        "SELECT d.id, d.funcao, d.data, d.valor_centavos, "
+        "l.total_centavos, l.fechada_em, "
+        "(SELECT COUNT(*) FROM presencas p WHERE p.diaria_id = d.id "
+        "  AND p.status = 'presente') AS presentes, "
+        "(SELECT COUNT(*) FROM presencas p WHERE p.diaria_id = d.id "
+        "  AND p.status = 'ausente') AS ausentes, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  WHERE p.diaria_id = d.id AND p.status = 'presente' "
+        "    AND p.pago_em IS NULL) AS a_pagar_centavos, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  WHERE p.diaria_id = d.id AND p.status = 'presente' "
+        "    AND p.pago_em IS NOT NULL) AS pago_centavos "
+        "FROM diarias d JOIN listas_presenca l ON l.diaria_id = d.id "
+        "WHERE d.empresa_id = ? AND l.status = 'fechada' "
+        "ORDER BY d.data DESC, d.id DESC LIMIT 50", (empresa_id,))
+    return {"totais": totais, "diarias": diarias}
+
+
+def financeiro_freelancer(db, freelancer_id):
+    totais = db.query(
+        "SELECT "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente' AND p.pago_em IS NULL) "
+        "  AS a_receber_centavos, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente' AND p.pago_em IS NOT NULL) "
+        "  AS recebido_centavos, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = ? AND l.status = 'fechada' "
+        "    AND p.status = 'presente' AND p.pago_em IS NOT NULL "
+        "    AND p.recebimento_confirmado_em IS NULL) "
+        "  AS aguardando_confirmacao",
+        (freelancer_id, freelancer_id, freelancer_id))[0]
+    return totais
+
+
+def presencas_pendentes_empresa(db, empresa_id, momento=None,
+                                gerar_aviso=True):
+    """Diárias já iniciadas, com confirmado, cuja lista não fechou.
+
+    Gera lembrete interno uma vez por dia/diária (chave única) quando a
+    empresa abre o painel — sem cron, como o resto do sistema."""
+    momento = momento or agora()
+    pendentes = db.query(
+        "SELECT d.id, d.funcao, d.data, d.inicio, "
+        "(SELECT COUNT(*) FROM interesses i WHERE i.diaria_id = d.id "
+        "  AND i.status = 'confirmado') AS confirmados, "
+        "(SELECT COUNT(*) FROM presencas p WHERE p.diaria_id = d.id) "
+        "  AS marcados "
+        "FROM diarias d "
+        "LEFT JOIN listas_presenca l ON l.diaria_id = d.id "
+        "WHERE d.empresa_id = ? AND d.status <> 'cancelada' "
+        "AND d.inicio <= ? "
+        "AND (l.status IS NULL OR l.status = 'aberta') "
+        "AND EXISTS (SELECT 1 FROM interesses i WHERE i.diaria_id = d.id "
+        "            AND i.status = 'confirmado') "
+        "ORDER BY d.inicio", (empresa_id, fmt_dt(momento)))
+    if gerar_aviso:
+        for p in pendentes:
+            notificar(
+                db, empresa_id, "presenca_pendente",
+                f"Lista de presença pendente: {p['funcao']}",
+                f"Marque presente/ausente de todos os "
+                f"{p['confirmados']} confirmado(s) e feche a lista "
+                "para gerar o pagamento.",
+                p["id"],
+                chave=f"presenca-pendente:{p['id']}:"
+                      f"{momento.strftime('%Y-%m-%d')}")
+    return pendentes
+
+
 # ------------------------------------------------------------------ EU VOU
 
 def eu_vou(db, freelancer_id, diaria_id, momento=None):
@@ -608,6 +1142,7 @@ def eu_vou(db, freelancer_id, diaria_id, momento=None):
     diaria = buscar_diaria(db, diaria_id)
     if not diaria:
         raise Erro("diária não encontrada")
+    garantir_sem_bloqueio_falta(db, freelancer_id, momento)
     visivel, f, _ = visivel_para(db, diaria, freelancer_id, momento)
     if not visivel:
         mensagens = {
@@ -669,6 +1204,16 @@ def eu_vou(db, freelancer_id, diaria_id, momento=None):
 
 def confirmar(db, empresa_id, diaria_id, interesse_id):
     diaria = diaria_da_empresa(db, empresa_id, diaria_id)
+    alvo = db.query(
+        "SELECT freelancer_id, status FROM interesses "
+        "WHERE id = ? AND diaria_id = ?", (interesse_id, diaria_id))
+    if alvo and alvo[0]["status"] == "interessado":
+        bloqueio = bloqueio_vigente(db, alvo[0]["freelancer_id"])
+        if bloqueio:
+            raise Erro(
+                "esse freelancer está bloqueado por faltas até "
+                f"{_data_curta(bloqueio['fim_em'])} — não dá para "
+                "confirmar durante o bloqueio")
     # UPDATE atômico com o limite de vagas dentro da condição: mesmo com
     # cliques simultâneos, confirmados nunca passam das vagas.
     afetadas, _ = db.execute(
@@ -742,12 +1287,30 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
         "im.atualizado_em AS freelancer_foto_em, "
         "EXISTS (SELECT 1 FROM prioritarios p WHERE p.empresa_id = ? "
         "        AND p.freelancer_id = i.freelancer_id) AS prioritario, "
+        "pr.status AS presenca_status, pr.pago_em, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = i.freelancer_id "
+        "    AND l.status = 'fechada' AND p.status = 'presente') "
+        "  AS freelancer_presencas, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id = p.diaria_id "
+        "  WHERE p.freelancer_id = i.freelancer_id "
+        "    AND l.status = 'fechada' AND p.status = 'ausente') "
+        "  AS freelancer_faltas, "
+        "(SELECT MAX(b.fim_em) FROM bloqueios_falta b "
+        "  WHERE b.freelancer_id = i.freelancer_id "
+        "    AND b.desbloqueado_em IS NULL AND b.inicio_em <= ? "
+        "    AND b.fim_em > ?) AS freelancer_bloqueio_ate, "
         + _REPUTACAO.format(alias="u").replace(
             "reputacao_media", "freelancer_reputacao_media").replace(
             "reputacao_qtd", "freelancer_reputacao_qtd") + " "
         "FROM interesses i JOIN usuarios u ON u.id = i.freelancer_id "
         "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
-        "WHERE i.diaria_id = ? ORDER BY i.criado_em", (empresa_id, diaria_id))
+        "LEFT JOIN presencas pr ON pr.diaria_id = i.diaria_id "
+        "  AND pr.freelancer_id = i.freelancer_id "
+        "WHERE i.diaria_id = ? ORDER BY i.criado_em",
+        (empresa_id, fmt_dt(agora()), fmt_dt(agora()), diaria_id))
 
 
 # ------------------------------------------------------- listagens / telas
@@ -857,11 +1420,18 @@ def minhas_diarias(db, freelancer_id):
         + ", (SELECT estrelas FROM avaliacoes a WHERE a.diaria_id = d.id "
         "    AND a.avaliador_id = ?) AS minha_avaliacao, "
         "(SELECT comentario FROM avaliacoes a WHERE a.diaria_id = d.id "
-        "    AND a.avaliador_id = ?) AS meu_comentario "
+        "    AND a.avaliador_id = ?) AS meu_comentario, "
+        "pr.status AS presenca_status, "
+        "pr.valor_centavos AS presenca_valor_centavos, pr.pago_em, "
+        "pr.recebimento_confirmado_em, "
+        "l.status AS lista_status "
         "FROM interesses i "
         "JOIN diarias d ON d.id = i.diaria_id "
         "JOIN usuarios u ON u.id = d.empresa_id "
         "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
+        "LEFT JOIN presencas pr ON pr.diaria_id = d.id "
+        "  AND pr.freelancer_id = i.freelancer_id "
+        "LEFT JOIN listas_presenca l ON l.diaria_id = d.id "
         "WHERE i.freelancer_id = ? ORDER BY d.data DESC, d.inicio DESC",
         (freelancer_id, freelancer_id, freelancer_id))
     grupos = {"aguardando": [], "confirmadas": [], "encerradas": []}
@@ -1204,13 +1774,42 @@ def dashboard_admin(db, periodo_dias=30, momento=None):
         "  AS confirmados_periodo, "
         "(SELECT COUNT(*) FROM interesses WHERE status='confirmado' "
         "   AND atualizado_em >= ? AND atualizado_em < ?) "
-        "  AS confirmados_periodo_ant",
+        "  AS confirmados_periodo_ant, "
+        # presença / contabilidade / bloqueio por faltas
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id=p.diaria_id "
+        "  WHERE l.status='fechada' AND p.status='presente') AS presencas, "
+        "(SELECT COUNT(*) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id=p.diaria_id "
+        "  WHERE l.status='fechada' AND p.status='ausente') AS ausencias, "
+        "(SELECT COUNT(*) FROM listas_presenca WHERE status='fechada') "
+        "  AS listas_fechadas, "
+        "(SELECT COUNT(*) FROM diarias d "
+        "  LEFT JOIN listas_presenca l ON l.diaria_id=d.id "
+        "  WHERE d.status <> 'cancelada' AND d.inicio <= ? "
+        "    AND (l.status IS NULL OR l.status='aberta') "
+        "    AND EXISTS (SELECT 1 FROM interesses i "
+        "      WHERE i.diaria_id=d.id AND i.status='confirmado')) "
+        "  AS listas_pendentes, "
+        "(SELECT COUNT(DISTINCT freelancer_id) FROM bloqueios_falta "
+        "  WHERE desbloqueado_em IS NULL AND inicio_em <= ? "
+        "    AND fim_em > ?) AS bloqueados_falta_agora, "
+        "(SELECT COUNT(*) FROM bloqueios_falta) AS bloqueios_falta_total, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id=p.diaria_id "
+        "  WHERE l.status='fechada' AND p.status='presente' "
+        "    AND p.pago_em IS NULL) AS valor_a_pagar_centavos, "
+        "(SELECT COALESCE(SUM(p.valor_centavos),0) FROM presencas p "
+        "  JOIN listas_presenca l ON l.diaria_id=p.diaria_id "
+        "  WHERE l.status='fechada' AND p.status='presente' "
+        "    AND p.pago_em IS NOT NULL) AS valor_pago_centavos",
         (agora_txt, limite_online, agora_txt, limite_online,
          agora_txt, limite_online, agora_txt, limite_online, agora_txt,
          agora_txt, hoje.isoformat(), agora_txt, agora_txt,
          p_ini, p_fim, p_ant, p_ini, p_ini, p_fim, p_ant, p_ini,
          p_ini, p_fim, p_ant, p_ini, p_ini, p_fim, p_ant, p_ini,
-         p_ini, p_fim, p_ant, p_ini))[0]
+         p_ini, p_fim, p_ant, p_ini,
+         agora_txt, agora_txt, agora_txt))[0]
 
     # -- 2) série por dia (cadastros, diárias, EU VOU, confirmações)
     serie = db.query(
@@ -1312,6 +1911,20 @@ def dashboard_admin(db, periodo_dias=30, momento=None):
         "    JOIN usuarios v ON v.id=a.avaliado_id "
         "    JOIN diarias d ON d.id=a.diaria_id "
         "    ORDER BY a.id DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'presenca', l.fechada_em, "
+        "    u.nome || ' fechou a lista de presença de ' || d.funcao, "
+        "    'total R$ ' || printf('%.2f', l.total_centavos / 100.0) "
+        "    FROM listas_presenca l JOIN diarias d ON d.id=l.diaria_id "
+        "    JOIN usuarios u ON u.id=d.empresa_id "
+        "    WHERE l.status='fechada' "
+        "    ORDER BY l.fechada_em DESC LIMIT 10) "
+        "UNION ALL SELECT * FROM ("
+        "  SELECT 'bloqueio', b.criado_em, "
+        "    f.nome || ' bloqueado por faltas (' || b.dias || ' dias)', "
+        "    'ciclo ' || b.ciclo || ' · até ' || substr(b.fim_em,1,10) "
+        "    FROM bloqueios_falta b JOIN usuarios f ON f.id=b.freelancer_id "
+        "    ORDER BY b.id DESC LIMIT 10) "
         "ORDER BY quando DESC LIMIT 20")
 
     publicadas = k["diarias_total"]
@@ -1353,6 +1966,18 @@ def dashboard_admin(db, periodo_dias=30, momento=None):
                                 if k["avaliacao_media"] is not None else None),
             "avaliacoes_qtd": k["avaliacoes_qtd"],
             "avaliacoes_ocultas": k["avaliacoes_ocultas"],
+            "presencas": k["presencas"],
+            "ausencias": k["ausencias"],
+            "taxa_comparecimento": (
+                round(100.0 * k["presencas"]
+                      / (k["presencas"] + k["ausencias"]), 1)
+                if (k["presencas"] + k["ausencias"]) else 0.0),
+            "listas_fechadas": k["listas_fechadas"],
+            "listas_pendentes": k["listas_pendentes"],
+            "bloqueados_falta_agora": k["bloqueados_falta_agora"],
+            "bloqueios_falta_total": k["bloqueios_falta_total"],
+            "valor_a_pagar_centavos": k["valor_a_pagar_centavos"],
+            "valor_pago_centavos": k["valor_pago_centavos"],
         },
         "periodo": {
             "cad_empresas": k["cad_empresas"],

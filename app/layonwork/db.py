@@ -337,6 +337,55 @@ SCHEMA = [
         detalhe TEXT NOT NULL DEFAULT '',
         criado_em TEXT NOT NULL
     )""",
+    # Lista de presença por diária: a empresa marca presente/ausente de
+    # TODOS os confirmados e só então fecha a lista — fechar gera a
+    # contabilidade do pagamento. Uma lista por diária.
+    """CREATE TABLE IF NOT EXISTS listas_presenca (
+        diaria_id INTEGER PRIMARY KEY REFERENCES diarias(id),
+        status TEXT NOT NULL DEFAULT 'aberta'
+            CHECK (status IN ('aberta','fechada')),
+        total_centavos INTEGER NOT NULL DEFAULT 0,
+        fechada_em TEXT,
+        fechada_por INTEGER,
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL
+    )""",
+    # Presença de cada confirmado + contabilidade: presente = valor da
+    # diária a pagar; ausente = R$ 0. pago_em = empresa marcou que pagou
+    # (registro informativo, sem processar pagamento);
+    # recebimento_confirmado_em = freelancer confirmou que recebeu.
+    # bloqueio_id liga a ausência ao bloqueio por faltas que ela gerou
+    # (falta já contabilizada não gera outro bloqueio sozinha).
+    """CREATE TABLE IF NOT EXISTS presencas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        diaria_id INTEGER NOT NULL REFERENCES diarias(id),
+        freelancer_id INTEGER NOT NULL REFERENCES usuarios(id),
+        status TEXT NOT NULL CHECK (status IN ('presente','ausente')),
+        valor_centavos INTEGER NOT NULL DEFAULT 0,
+        marcado_em TEXT NOT NULL,
+        marcado_por INTEGER,
+        pago_em TEXT,
+        recebimento_confirmado_em TEXT,
+        bloqueio_id INTEGER,
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL,
+        UNIQUE (diaria_id, freelancer_id)
+    )""",
+    # Bloqueio por faltas: 3 ausências em listas fechadas = bloqueio em
+    # TODAS as empresas, progressivo (7, 14, 30, 60, 90 dias). Vigente
+    # enquanto agora < fim_em e não desbloqueado pelo admin.
+    """CREATE TABLE IF NOT EXISTS bloqueios_falta (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        freelancer_id INTEGER NOT NULL REFERENCES usuarios(id),
+        ciclo INTEGER NOT NULL DEFAULT 1,
+        dias INTEGER NOT NULL DEFAULT 7,
+        faltas INTEGER NOT NULL DEFAULT 3,
+        inicio_em TEXT NOT NULL,
+        fim_em TEXT NOT NULL,
+        desbloqueado_em TEXT,
+        desbloqueado_por TEXT,
+        criado_em TEXT NOT NULL
+    )""",
     "CREATE INDEX IF NOT EXISTS idx_diarias_empresa ON diarias(empresa_id)",
     "CREATE INDEX IF NOT EXISTS idx_interesses_diaria ON interesses(diaria_id)",
     "CREATE INDEX IF NOT EXISTS idx_interesses_freelancer ON interesses(freelancer_id)",
@@ -362,6 +411,15 @@ SCHEMA = [
     # só nasce na migração abaixo, e índice antes dela quebraria a subida.
     "CREATE INDEX IF NOT EXISTS idx_notificacoes_criado ON notificacoes(criado_em)",
     "CREATE INDEX IF NOT EXISTS idx_auditoria_criado ON auditoria(criado_em)",
+    # Presença/contabilidade/bloqueio: consultas por diária, por
+    # freelancer e agregações da dashboard sem varrer tabela.
+    "CREATE INDEX IF NOT EXISTS idx_presencas_diaria ON presencas(diaria_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_presencas_freelancer "
+    "ON presencas(freelancer_id, status, bloqueio_id)",
+    "CREATE INDEX IF NOT EXISTS idx_listas_presenca_status "
+    "ON listas_presenca(status, fechada_em)",
+    "CREATE INDEX IF NOT EXISTS idx_bloqueios_falta_freelancer "
+    "ON bloqueios_falta(freelancer_id, fim_em)",
 ]
 
 CATEGORIAS_INICIAIS = [
