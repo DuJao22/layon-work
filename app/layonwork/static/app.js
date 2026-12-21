@@ -409,3 +409,47 @@
   setInterval(atualizar, 30000);
   document.addEventListener("visibilitychange", atualizar);
 })();
+
+// Intro cinematográfica da landing: estágios de entrada, reveal no
+// scroll e parallax leve das formas. Só roda sem prefers-reduced-motion;
+// sem JS (ou com movimento reduzido) o conteúdo já nasce visível e o CTA
+// nunca espera animação.
+(function () {
+  var intro = document.querySelector("[data-intro]");
+  if (!intro) return;
+  var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduzido) return;
+  intro.classList.add("intro-animando");
+
+  var alvos = document.querySelectorAll("[data-revelar]");
+  if ("IntersectionObserver" in window && alvos.length) {
+    alvos.forEach(function (el) { el.classList.add("revelar-pendente"); });
+    var observador = new IntersectionObserver(function (entradas) {
+      entradas.forEach(function (entrada) {
+        if (entrada.isIntersecting) {
+          entrada.target.classList.add("revelado");
+          observador.unobserve(entrada.target);
+        }
+      });
+    }, {threshold: 0.18});
+    alvos.forEach(function (el) { observador.observe(el); });
+  }
+
+  var formas = intro.querySelectorAll("[data-parallax]");
+  if (!formas.length) return;
+  var agendado = false;
+  function parallax() {
+    agendado = false;
+    var caixa = intro.getBoundingClientRect();
+    if (caixa.bottom < 0 || caixa.top > window.innerHeight) return;
+    var progresso = Math.max(-1, Math.min(1, -caixa.top / caixa.height));
+    formas.forEach(function (forma) {
+      var forca = parseFloat(forma.getAttribute("data-parallax")) || 0;
+      forma.style.translate = "0 " + (progresso * forca).toFixed(1) + "px";
+    });
+  }
+  window.addEventListener("scroll", function () {
+    if (!agendado) { agendado = true; requestAnimationFrame(parallax); }
+  }, {passive: true});
+  parallax();
+})();

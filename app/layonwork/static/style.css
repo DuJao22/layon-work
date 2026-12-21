@@ -233,3 +233,99 @@ legend{font-weight:700;color:var(--indigo);padding:0 .4rem}
   .dash-grade{grid-template-columns:1fr 1fr;gap:0 1rem}
   .dash-saude{grid-template-columns:repeat(4,1fr)}
 }
+
+/* intro cinematográfica da landing (referência 21st.dev: Cinematic
+   Landing Hero #11494 + Shape Landing Hero #524; implementação própria,
+   só CSS/JS leve). Conteúdo nasce visível: a animação é enfeite, nunca
+   portão — CTA na primeira tela e prefers-reduced-motion desliga tudo. */
+.pagina:has(.intro){max-width:1080px}
+.intro{position:relative;overflow:hidden;border-radius:28px;color:#fff;
+  background:linear-gradient(155deg,#1c1a4d 0%,var(--indigo) 42%,var(--indigo-2) 78%,#6d28d9 130%);
+  padding:2.6rem 1.4rem 2rem;margin:.4rem 0 1.4rem;box-shadow:0 24px 60px rgba(43,42,107,.35);
+  isolation:isolate}
+.intro-formas{position:absolute;inset:0;z-index:-1;overflow:hidden}
+.intro-blob{position:absolute;border-radius:50%;filter:blur(46px);opacity:.75;
+  will-change:transform}
+.intro-blob-a{width:340px;height:340px;right:-90px;top:-120px;
+  background:radial-gradient(circle at 35% 35%,#fbbf24,var(--ambar-2));
+  animation:intro-flutuar 11s ease-in-out infinite alternate}
+.intro-blob-b{width:300px;height:300px;left:-110px;bottom:-140px;
+  background:radial-gradient(circle at 40% 40%,#818cf8,#4338ca);
+  animation:intro-flutuar 14s ease-in-out infinite alternate-reverse}
+.intro-anel{position:absolute;width:210px;height:210px;right:6%;bottom:-90px;
+  border:26px solid rgba(245,158,11,.28);border-radius:50%;
+  animation:intro-girar 26s linear infinite}
+.intro-grade{position:absolute;inset:0;opacity:.16;
+  background-image:linear-gradient(rgba(255,255,255,.5) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(255,255,255,.5) 1px,transparent 1px);
+  background-size:44px 44px;
+  -webkit-mask-image:radial-gradient(ellipse 90% 80% at 50% 20%,#000,transparent 75%);
+  mask-image:radial-gradient(ellipse 90% 80% at 50% 20%,#000,transparent 75%)}
+@keyframes intro-flutuar{from{transform:translate3d(0,0,0) scale(1)}
+  to{transform:translate3d(-26px,30px,0) scale(1.12)}}
+@keyframes intro-girar{to{transform:rotate(360deg)}}
+.intro-conteudo{position:relative;max-width:680px}
+.intro-marca{font-size:1.5rem;font-weight:900;letter-spacing:-.03em;margin:0 0 1.1rem}
+.intro-marca span{color:var(--ambar)}
+.intro .selo{background:rgba(245,158,11,.18);color:#fcd34d;
+  border:1px solid rgba(245,158,11,.45)}
+.intro h1{font-size:2.45rem;line-height:1.04;letter-spacing:-.03em;color:#fff;
+  margin:.7rem 0}
+.intro h1 em{font-style:normal;color:transparent;
+  background:linear-gradient(92deg,#fbbf24,#f59e0b 55%,#fde68a);
+  -webkit-background-clip:text;background-clip:text}
+.intro .sub{color:rgba(255,255,255,.88);font-size:1.1rem;max-width:34rem}
+.intro .acoes{margin:1.3rem 0 .4rem}
+.btn-vidro{background:rgba(255,255,255,.12);color:#fff;
+  border:1.5px solid rgba(255,255,255,.45);backdrop-filter:blur(6px)}
+.btn-vidro:hover{background:rgba(255,255,255,.22)}
+.intro-entrar{color:rgba(255,255,255,.85);margin:.4rem 0 0}
+.intro-entrar a{color:#fcd34d;font-weight:800}
+.intro-selos{display:flex;flex-wrap:wrap;gap:.45rem;list-style:none;
+  padding:0;margin:1.2rem 0 0}
+.intro-selos li{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.22);
+  border-radius:999px;padding:.32rem .8rem;font-size:.86rem;font-weight:600}
+.intro-instalar{margin-top:1rem}
+.intro-ios{color:rgba(255,255,255,.85)}
+.intro-rolar{display:flex;align-items:center;gap:.55rem;color:rgba(255,255,255,.65);
+  font-size:.85rem;margin:1.6rem 0 0}
+.intro-rolar span{display:inline-block;width:22px;height:36px;border:2px solid rgba(255,255,255,.5);
+  border-radius:12px;position:relative}
+.intro-rolar span::after{content:"";position:absolute;left:50%;top:6px;width:5px;height:8px;
+  margin-left:-2.5px;border-radius:99px;background:#fcd34d;
+  animation:intro-rolar-ponto 1.8s ease-in-out infinite}
+@keyframes intro-rolar-ponto{0%{transform:translateY(0);opacity:1}
+  70%{transform:translateY(12px);opacity:0}100%{transform:translateY(0);opacity:0}}
+/* estágios da entrada: só anima quem pode (JS adiciona .intro-animando
+   quando não há prefers-reduced-motion); sem a classe, tudo visível */
+.intro-animando .intro-estagio{opacity:0;transform:translateY(22px);
+  animation:intro-entrar .8s cubic-bezier(.2,.7,.2,1) forwards;
+  animation-delay:var(--d,0s)}
+@keyframes intro-entrar{to{opacity:1;transform:none}}
+/* reveal no scroll dos passos/final (JS adiciona .revelar-pendente) */
+.revelar-pendente{opacity:0;transform:translateY(26px)}
+.revelar-pendente.revelado{opacity:1;transform:none;
+  transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1)}
+.intro-final{background:linear-gradient(150deg,var(--indigo),var(--indigo-2));
+  color:#fff;border-radius:24px;padding:1.6rem 1.4rem;margin:1.4rem 0;
+  box-shadow:var(--sombra)}
+.intro-final h2{color:#fff;margin-top:0}
+.intro-final p{color:rgba(255,255,255,.88);max-width:36rem}
+@media(min-width:700px){
+  .intro{padding:4rem 3rem 3rem}
+  .intro h1{font-size:3.6rem}
+  .intro .acoes{flex-direction:row}
+  .intro .acoes .btn-grande{width:auto;flex:1}
+}
+@media(prefers-reduced-motion:reduce){
+  .intro-blob,.intro-anel,.intro-rolar span::after{animation:none!important}
+  .intro-animando .intro-estagio{opacity:1;transform:none;animation:none}
+  .revelar-pendente{opacity:1;transform:none;transition:none}
+  .cartao,.dash-kpi,.btn,.dash-barra-trilho i{animation:none!important;transition:none!important}
+}
+/* presença, pagamento e bloqueio por faltas */
+.flash.atencao{background:#fef3c7;color:#92400e}
+.presenca-acoes{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.5rem;align-items:center}
+.presenca-marcada{outline:3px solid var(--ambar);outline-offset:1px}
+button.btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
+.numeros-presenca div{background:linear-gradient(150deg,#92400e,var(--ambar-2))}
