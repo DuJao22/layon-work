@@ -45,6 +45,14 @@ def dt_br(iso):
     return f"{data_br(iso)} às {hora(iso)}" if iso else "—"
 
 
+def whatsapp_url(telefone):
+    """Link wa.me a partir do telefone cadastrado (com ou sem DDI 55)."""
+    digitos = "".join(c for c in (telefone or "") if c.isdigit())
+    if len(digitos) in (10, 11):
+        digitos = "55" + digitos
+    return f"https://wa.me/{digitos}" if len(digitos) >= 12 else ""
+
+
 def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, erro=None):
     nav = ""
     if papel == "empresa":
@@ -430,6 +438,10 @@ def badge_fase(fase):
 
 def card_diaria_empresa(d):
     c = d["contagens"]
+    pedidos = ""
+    if c["interessados"]:
+        pedidos = (f' <span class="badge destaque">🙋 {c["interessados"]} '
+                   f'pedido(s) aguardando você</span>')
     return f"""
 <article class="cartao diaria">
   <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>{badge_fase(d['fase'])}</div>
@@ -438,7 +450,8 @@ def card_diaria_empresa(d):
   {prazo_pagamento_html(d)}
   <p class="meta">Vagas {c['confirmados']}/{d['vagas']} confirmadas ·
   {c['interessados']} aguardando · prioritários {dt_br(d['libera_prioritarios_em'])} ·
-  geral {dt_br(d['libera_geral_em']) if d['libera_geral_em'] else 'não abre'}</p>
+  geral {dt_br(d['libera_geral_em']) if d['libera_geral_em'] else 'não abre'}{pedidos}</p>
+  <a class="btn" href="/empresa/diarias/{d['id']}#quem-vai">👥 Quem vai ({c['confirmados']}/{d['vagas']})</a>
   <a class="btn btn-claro" href="/empresa/diarias/{d['id']}">Gerenciar</a>
 </article>"""
 

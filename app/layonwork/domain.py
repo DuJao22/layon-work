@@ -1565,6 +1565,70 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
         (empresa_id, fmt_dt(agora()), fmt_dt(agora()), diaria_id))
 
 
+def quem_vai_empresa(db, empresa_id, momento=None):
+    """Visão do dia da empresa: diárias ativas de hoje e amanhã com quem
+    já confirmou (vai trabalhar) e quem pediu pra ir (EU VOU aguardando).
+
+    Uma consulta só. Telefone/foto só de quem clicou EU VOU numa diária
+    desta empresa (filtro por empresa_id) — isolamento de sempre.
+    Retorna lista de dias: [{data, rotulo, diarias: [{..., confirmados:
+    [...], pedidos: [...]}]}] só com dias que têm diária ativa.
+    """
+    momento = momento or agora()
+    hoje = momento.date()
+    dias = [(hoje, "Hoje"), (hoje + timedelta(days=1), "Amanhã")]
+    linhas = db.query(
+        "SELECT d.id AS diaria_id, d.funcao, d.data, d.inicio, d.termino, "
+        "d.vagas, d.cidade, i.id AS interesse_id, i.status, "
+        "i.criado_em, i.atualizado_em, i.freelancer_id, "
+        "u.nome AS freelancer_nome, u.telefone AS freelancer_telefone, "
+        "(im.usuario_id IS NOT NULL) AS freelancer_tem_foto, "
+        "im.atualizado_em AS freelancer_foto_em, "
+        "(SELECT MAX(b.fim_em) FROM bloqueios_falta b "
+        "  WHERE b.freelancer_id = i.freelancer_id "
+        "    AND b.desbloqueado_em IS NULL AND b.inicio_em <= ? "
+        "    AND b.fim_em > ?) AS freelancer_bloqueio_ate, "
+        + _REPUTACAO.format(alias="u").replace(
+            "reputacao_media", "freelancer_reputacao_media").replace(
+            "reputacao_qtd", "freelancer_reputacao_qtd") + " "
+        "FROM diarias d "
+        "LEFT JOIN interesses i ON i.diaria_id = d.id "
+        "  AND i.status IN ('confirmado', 'interessado') "
+        "LEFT JOIN usuarios u ON u.id = i.freelancer_id "
+        "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
+        "WHERE d.empresa_id = ? AND d.status = 'ativa' "
+        "  AND d.data IN (?, ?) "
+        "ORDER BY d.data, d.inicio, i.status DESC, i.criado_em",
+        (fmt_dt(momento), fmt_dt(momento), empresa_id,
+         dias[0][0].isoformat(), dias[1][0].isoformat()))
+    por_dia = {d.isoformat(): {"data": d.isoformat(), "rotulo": rotulo,
+                               "diarias": {}} for d, rotulo in dias}
+    for l in linhas:
+        dia = por_dia[l["data"]]
+        diaria = dia["diarias"].setdefault(l["diaria_id"], {
+            "id": l["diaria_id"], "funcao": l["funcao"], "data": l["data"],
+            "inicio": l["inicio"], "termino": l["termino"],
+            "vagas": l["vagas"], "cidade": l["cidade"],
+            "confirmados": [], "pedidos": []})
+        if l["interesse_id"] is None:
+            continue
+        pessoa = {k: l[k] for k in (
+            "interesse_id", "status", "criado_em", "atualizado_em",
+            "freelancer_id", "freelancer_nome", "freelancer_telefone",
+            "freelancer_tem_foto", "freelancer_foto_em",
+            "freelancer_bloqueio_ate", "freelancer_reputacao_media",
+            "freelancer_reputacao_qtd")}
+        chave = "confirmados" if l["status"] == "confirmado" else "pedidos"
+        diaria[chave].append(pessoa)
+    resultado = []
+    for d, _rotulo in dias:
+        dia = por_dia[d.isoformat()]
+        if dia["diarias"]:
+            dia["diarias"] = list(dia["diarias"].values())
+            resultado.append(dia)
+    return resultado
+
+
 # ------------------------------------------------------- listagens / telas
 
 def diarias_da_empresa(db, empresa_id):

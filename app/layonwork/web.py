@@ -496,12 +496,62 @@ class App:
               <div><strong>{confirmados}</strong><span>confirmados</span></div>
             </div>
             <p><a class="btn btn-grande" href="/empresa/diarias/nova">+ Publicar diária</a></p>
-            <p><a class="btn btn-claro" href="/empresa/financeiro">🧾 Financeiro — presenças e pagamentos</a>
+            <p><a class="btn" href="/empresa/quem-vai">👥 Quem vai hoje/amanhã</a>
+            <a class="btn btn-claro" href="/empresa/financeiro">🧾 Financeiro — presenças e pagamentos</a>
             <a class="btn btn-claro" href="/empresa/historico">🗂️ Histórico — quem trabalhou</a>
             <a class="btn btn-claro" href="/empresa/prioritarios">⭐ Prioritários</a></p>
             <h2>Hoje</h2>{''.join(tpl.card_diaria_empresa(d) for d in de_hoje) or '<p class="vazio">Nenhuma diária hoje.</p>'}
             <h2>Próximas</h2>{''.join(tpl.card_diaria_empresa(d) for d in proximas[:5]) or '<p class="vazio">Nenhuma diária próxima.</p>'}"""
             return self.pagina(ctx, "Início", corpo)
+        if caminho == "/empresa/quem-vai" and metodo == "GET":
+            dias = dom.quem_vai_empresa(db, empresa["id"])
+            corpo = "<h1>👥 Quem vai</h1>"
+            if not dias:
+                corpo += ('<p class="vazio">Nenhuma diária ativa hoje ou '
+                          'amanhã.</p>')
+            for dia in dias:
+                corpo += (f"<h2>{esc(dia['rotulo'])} — "
+                          f"{tpl.data_br(dia['data'])}</h2>")
+                for d in dia["diarias"]:
+                    faltam = max(d["vagas"] - len(d["confirmados"]), 0)
+
+                    def pessoa(p, rotulo):
+                        wa = tpl.whatsapp_url(p["freelancer_telefone"])
+                        contato = esc(p["freelancer_telefone"])
+                        if wa:
+                            contato += (f' · <a href="{wa}" target="_blank" '
+                                        f'rel="noopener">💬 WhatsApp</a>')
+                        bloqueio = ""
+                        if p.get("freelancer_bloqueio_ate"):
+                            bloqueio = (' <span class="badge alerta">⛔ '
+                                        'bloqueado por faltas</span>')
+                        return f"""<article class="cartao pessoa">
+                          <h3 class="com-avatar">{tpl.avatar(
+                              p['freelancer_nome'], p['freelancer_id'],
+                              "foto", p.get("freelancer_tem_foto"),
+                              p.get("freelancer_foto_em"))}
+                          {esc(p['freelancer_nome'])}{bloqueio}</h3>
+                          <p class="meta">{tpl.reputacao(
+                              p.get('freelancer_reputacao_media'),
+                              p.get('freelancer_reputacao_qtd'))} ·
+                          {contato} · {rotulo} {tpl.dt_br(
+                              p['atualizado_em'] if rotulo == 'confirmado em'
+                              else p['criado_em'])}</p></article>"""
+
+                    corpo += f"""
+                    <h3>{esc(d['funcao'])} · {tpl.hora(d['inicio'])}–{tpl.hora(d['termino'])}
+                    · {esc(d['cidade'])}</h3>
+                    <p class="meta">Vagas {d['vagas']} · confirmados
+                    {len(d['confirmados'])} · pedidos {len(d['pedidos'])} ·
+                    faltam {faltam} vaga(s) ·
+                    <a href="/empresa/diarias/{d['id']}#quem-vai">abrir diária</a></p>
+                    <h4>✅ Confirmados — vão trabalhar ({len(d['confirmados'])})</h4>
+                    {''.join(pessoa(p, 'confirmado em') for p in d['confirmados'])
+                     or '<p class="vazio">Ninguém confirmado ainda.</p>'}
+                    <h4>🙋 Pediram pra ir — aguardando você ({len(d['pedidos'])})</h4>
+                    {''.join(pessoa(p, 'pediu em') for p in d['pedidos'])
+                     or '<p class="vazio">Nenhum pedido aguardando.</p>'}"""
+            return self.pagina(ctx, "Quem vai", corpo)
         if caminho == "/empresa/diarias" and metodo == "GET":
             diarias = dom.diarias_da_empresa(db, empresa["id"])
             corpo = ('<h1>Minhas diárias</h1>'
@@ -526,17 +576,24 @@ class App:
                 diaria["contagens"] = c
                 diaria["fase"] = dom.fase(diaria, c["confirmados"])
                 interessados = dom.interessados_da_diaria(db, empresa["id"], diaria_id)
-                linhas = ""
+                # "Quem vai": confirmados x pedidos separados, sem misturar
+                # com a lista de presença de fechamento (foi/não foi, depois).
+                grupos = {"confirmado": [], "interessado": [], "outros": []}
+                rotulos = {"confirmado": "✅ Confirmado — vai trabalhar",
+                           "interessado": "🙋 Pediu pra ir",
+                           "nao_confirmado": "Recusado por você",
+                           "desistiu": "Desistiu",
+                           "cancelado": "Cancelado"}
                 for i in interessados:
                     botoes = ""
                     if i["status"] == "interessado":
                         botoes = f"""
                         <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/confirmar">
                         {tpl.csrf(token_csrf)}<input type="hidden" name="interesse_id" value="{i['id']}">
-                        <button class="btn btn-mini" type="submit">Confirmar</button></form>
+                        <button class="btn btn-mini" type="submit">✅ Confirmar</button></form>
                         <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/nao-confirmar">
                         {tpl.csrf(token_csrf)}<input type="hidden" name="interesse_id" value="{i['id']}">
-                        <button class="btn btn-mini btn-claro" type="submit">Não confirmar</button></form>"""
+                        <button class="btn btn-mini btn-claro" type="submit">Recusar</button></form>"""
                     selo = ' <span class="badge destaque">prioritário</span>' if i["prioritario"] else ""
                     if i.get("freelancer_bloqueio_ate"):
                         selo += (f' <span class="badge alerta">⛔ bloqueado '
@@ -564,17 +621,49 @@ class App:
                         else:
                             avaliar = ('<p class="meta">A avaliação libera depois do '
                                        'término da diária.</p>')
-                    linhas += f"""<article class="cartao pessoa">
+                    wa = tpl.whatsapp_url(i["freelancer_telefone"])
+                    contato = esc(i["freelancer_telefone"])
+                    if wa:
+                        contato += (f' · <a href="{wa}" target="_blank" '
+                                    f'rel="noopener">💬 WhatsApp</a>')
+                    if i["status"] == "confirmado":
+                        quando = (f"EU VOU em {tpl.dt_br(i['criado_em'])} · "
+                                  f"confirmado em {tpl.dt_br(i['atualizado_em'])}")
+                    elif i["status"] == "interessado":
+                        quando = f"pediu pra ir em {tpl.dt_br(i['criado_em'])}"
+                    else:
+                        quando = (f"EU VOU em {tpl.dt_br(i['criado_em'])} · "
+                                  f"{rotulos.get(i['status'], i['status']).lower()} "
+                                  f"em {tpl.dt_br(i['atualizado_em'])}")
+                    cartao = f"""<article class="cartao pessoa">
                       <h3 class="com-avatar">{tpl.avatar(i['freelancer_nome'],
                           i['freelancer_id'], "foto",
                           i.get("freelancer_tem_foto"),
                           i.get("freelancer_foto_em"))}
                       {esc(i['freelancer_nome'])}{selo}</h3>
                       <p class="meta">{tpl.reputacao(i.get('freelancer_reputacao_media'), i.get('freelancer_reputacao_qtd'))}{historico_presenca} ·
-                      {esc(i['freelancer_telefone'])} · {esc(i['freelancer_cidade'])} ·
-                      EU VOU em {tpl.dt_br(i['criado_em'])}</p>
-                      <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(i['status'], i['status'])}</span></p>
+                      {contato} · {esc(i['freelancer_cidade'])} · {quando}</p>
+                      <p><span class="badge {'ok' if i['status'] == 'confirmado' else 'destaque' if i['status'] == 'interessado' else 'neutro'}">{rotulos.get(i['status'], i['status'])}</span></p>
                       {botoes}{avaliar}</article>"""
+                    chave = i["status"] if i["status"] in grupos else "outros"
+                    grupos[chave].append(cartao)
+                faltam = max(diaria["vagas"] - c["confirmados"], 0)
+                quem_vai = f"""
+                <h2 id="quem-vai">👥 Quem vai</h2>
+                <div class="numeros">
+                  <div><strong>{diaria['vagas']}</strong><span>vagas</span></div>
+                  <div><strong>{c['confirmados']}</strong><span>confirmados</span></div>
+                  <div><strong>{c['interessados']}</strong><span>pedidos aguardando</span></div>
+                  <div><strong>{faltam}</strong><span>vagas faltando</span></div>
+                </div>
+                <h3>✅ Confirmados — vão trabalhar ({len(grupos['confirmado'])})</h3>
+                {''.join(grupos['confirmado']) or '<p class="vazio">Ninguém confirmado ainda.</p>'}
+                <h3>🙋 Pediram pra ir — aguardando você confirmar ({len(grupos['interessado'])})</h3>
+                {''.join(grupos['interessado']) or '<p class="vazio">Nenhum pedido aguardando.</p>'}"""
+                if grupos["outros"]:
+                    quem_vai += f"""
+                <h3>↩️ Desistências e recusados ({len(grupos['outros'])})</h3>
+                {''.join(grupos['outros'])}"""
                 pausar = (f'<form method="post" class="inline" action="/empresa/diarias/{diaria_id}/'
                           f'{"retomar" if diaria["status"] == "pausada" else "pausar"}">'
                           f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">'
@@ -590,14 +679,13 @@ class App:
                 elif estado_presenca["abriu"] and c["confirmados"]:
                     botao_presenca = (
                         f'<a class="btn btn-ambar" href="/empresa/diarias/'
-                        f'{diaria_id}/presenca">🧾 Lista de presença '
+                        f'{diaria_id}/presenca">🧾 Lista de presença (fechamento) '
                         f'({estado_presenca["marcados"]}/'
                         f'{estado_presenca["total_confirmados"]} marcados)</a>')
                 elif c["confirmados"]:
                     botao_presenca = (
                         f'<a class="btn btn-claro" href="/empresa/diarias/'
-                        f'{diaria_id}/presenca">🧾 Lista de presença '
-                        f'(abre no início)</a>')
+                        f'{diaria_id}/presenca">🧾 Lista de presença (fechamento — foi/não foi, abre no início)</a>')
                 else:
                     botao_presenca = ""
                 corpo = f"""
@@ -613,8 +701,7 @@ class App:
                         onsubmit="return confirm('Cancelar esta diária? Interessados serão avisados.')">
                   {tpl.csrf(token_csrf)}<button class="btn btn-perigo" type="submit">Cancelar diária</button></form>
                 </div>
-                <h2>Interessados ({len(interessados)})</h2>
-                {linhas or '<p class="vazio">Ninguém clicou EU VOU ainda.</p>'}"""
+                {quem_vai}"""
                 return self.pagina(ctx, diaria["funcao"], corpo)
             if metodo == "GET" and acao == "editar":
                 diaria = dom.diaria_da_empresa(db, empresa["id"], diaria_id)
