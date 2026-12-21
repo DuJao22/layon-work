@@ -3,6 +3,7 @@
 Sessão por cookie HttpOnly; CSRF por token derivado da sessão em todo POST
 autenticado. Páginas protegidas por papel (empresa/freelancer/admin).
 """
+import base64
 import hashlib
 import hmac
 import json
@@ -64,10 +65,11 @@ class App:
             raise dom.Erro("sessão expirada — recarregue a página e tente de novo")
 
     # -------------------------------------------------------------- rotas
-    def tratar(self, metodo, caminho, query, form, cookies):
+    def tratar(self, metodo, caminho, query, form, cookies, arquivos=None):
         token = cookies.get("sessao", "")
         usuario, papel = dom.sessao_usuario(self.db, token)
         ctx = {"usuario": usuario, "papel": papel, "token": token,
+               "arquivos": arquivos or {},
                "aviso": query.get("aviso", [None])[0]}
         try:
             return self._despachar(metodo, caminho, query, form, ctx)
@@ -78,6 +80,22 @@ class App:
             return self.pagina(ctx, "Ops", f"<h1>Ops</h1><p>{esc(str(e))}</p>"
                                            '<p><a href="javascript:history.back()">Voltar</a></p>',
                                status=400)
+
+    def imagem_enviada(self, ctx, form):
+        """Bytes da imagem enviada: campo oculto base64 (canvas já reduziu)
+        ou arquivo multipart. None quando nada foi escolhido."""
+        bruto = (form.get("imagem_base64") or "").strip()
+        if bruto:
+            if bruto.startswith("data:"):
+                bruto = bruto.split(",", 1)[-1]
+            try:
+                return base64.b64decode(bruto, validate=True)
+            except Exception:
+                raise dom.Erro("imagem inválida — escolha o arquivo de novo")
+        arquivo = ctx["arquivos"].get("imagem")
+        if arquivo and arquivo[2]:
+            return arquivo[2]
+        return None
 
     def _despachar(self, metodo, caminho, query, form, ctx):
         db = self.db
@@ -106,6 +124,29 @@ class App:
                     return 200, tipo + "; charset=utf-8", f.read(), []
             return 404, "text/plain", b"nao encontrado", []
 
+        m = re.match(r"^/midia/(logo|foto)/(\d+)$", caminho)
+        if m and metodo == "GET":
+            tipo_midia, dono_id = m.group(1), int(m.group(2))
+            dono = dom.buscar_usuario(db, dono_id)
+            esperado = "empresa" if tipo_midia == "logo" else "freelancer"
+            if not dono or dono["tipo"] != esperado:
+                return 404, "text/plain", b"nao encontrado", []
+            if tipo_midia == "foto":
+                quem = "admin" if ctx["papel"] == "admin" else ctx["usuario"]
+                if not dom.pode_ver_foto(db, quem, dono_id):
+                    # 404 (não 403): não confirma nem que a foto existe.
+                    return 404, "text/plain", b"nao encontrado", []
+            imagem = dom.buscar_imagem(db, dono_id)
+            if not imagem:
+                return 404, "text/plain", b"nao encontrado", []
+            mime, dados, atualizado = imagem
+            etag = '"' + hashlib.sha256(dados).hexdigest()[:24] + '"'
+            cache = ("public" if tipo_midia == "logo" else "private") \
+                + ", max-age=86400"
+            return 200, mime, dados, [("ETag", etag),
+                                      ("Cache-Control", cache),
+                                      ("X-Content-Type-Options", "nosniff")]
+
         # público
         if caminho == "/" and metodo == "GET":
             if ctx["papel"] == "empresa":
@@ -121,10 +162,15 @@ class App:
                 if tipo not in ("empresa", "freelancer"):
                     tipo = "freelancer"
                 return self.pagina(ctx, "Criar conta", tpl.form_cadastro(tipo))
+            imagem = self.imagem_enviada(ctx, form)
+            if imagem is not None:
+                dom.validar_imagem(imagem)  # erro claro antes de criar a conta
             usuario = dom.cadastrar(db, form.get("tipo", ""), form.get("nome", ""),
                                     form.get("telefone", ""), form.get("cpf", ""),
                                     form.get("cidade", ""),
                                     form.get("senha", ""), form.get("consentimento"))
+            if imagem is not None:
+                dom.salvar_imagem(db, usuario, imagem)
             token = dom.criar_sessao(db, usuario["id"], usuario["tipo"])
             destino = "/empresa" if usuario["tipo"] == "empresa" else "/freelancer"
             return self.redirecionar(destino, self.cookie_sessao(token))
@@ -168,7 +214,8 @@ class App:
             return self._empresa(metodo, caminho, query, form, ctx)
 
         # freelancer
-        if caminho in ("/freelancer", "/diarias", "/minhas-diarias", "/perfil") \
+        if caminho in ("/freelancer", "/diarias", "/minhas-diarias", "/perfil",
+                       "/perfil/foto", "/perfil/foto/remover") \
                 or re.match(r"^/diarias/\d+/(eu-vou|desistir)$", caminho):
             self.exigir(ctx, "freelancer")
             return self._freelancer(metodo, caminho, query, form, ctx)
@@ -206,7 +253,13 @@ class App:
             aguardando = sum(d["contagens"]["interessados"] for d in diarias)
             confirmados = sum(d["contagens"]["confirmados"] for d in diarias)
             corpo = f"""
-            <h1>Olá, {esc(empresa['nome'])}</h1>
+            <h1 class="com-avatar">{tpl.avatar(empresa['nome'], empresa['id'],
+                "logo", empresa.get("tem_imagem"), empresa.get("imagem_em"),
+                classe="avatar avatar-grande")} Olá, {esc(empresa['nome'])}</h1>
+            {'' if empresa.get("tem_imagem") else
+             '<p class="meta">Sua empresa ainda não tem logo — '
+             '<a href="/empresa/configuracoes">adicionar agora</a> '
+             'para os freelancers reconhecerem você nos cards.</p>'}
             <div class="numeros">
               <div><strong>{len(de_hoje)}</strong><span>diárias hoje</span></div>
               <div><strong>{len(proximas)}</strong><span>próximas</span></div>
@@ -254,7 +307,11 @@ class App:
                         <button class="btn btn-mini btn-claro" type="submit">Não confirmar</button></form>"""
                     selo = ' <span class="badge destaque">prioritário</span>' if i["prioritario"] else ""
                     linhas += f"""<article class="cartao pessoa">
-                      <h3>{esc(i['freelancer_nome'])}{selo}</h3>
+                      <h3 class="com-avatar">{tpl.avatar(i['freelancer_nome'],
+                          i['freelancer_id'], "foto",
+                          i.get("freelancer_tem_foto"),
+                          i.get("freelancer_foto_em"))}
+                      {esc(i['freelancer_nome'])}{selo}</h3>
                       <p class="meta">{esc(i['freelancer_telefone'])} · {esc(i['freelancer_cidade'])} ·
                       EU VOU em {tpl.dt_br(i['criado_em'])}</p>
                       <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(i['status'], i['status'])}</span></p>
@@ -343,6 +400,41 @@ class App:
             </form>
             {linhas or '<p class="vazio">Nenhum prioritário ainda.</p>'}"""
             return self.pagina(ctx, "Prioritários", corpo)
+        if caminho == "/empresa/configuracoes":
+            if metodo == "POST":
+                self.conferir_csrf(ctx, form)
+                nome = (form.get("nome") or "").strip()
+                cidade = (form.get("cidade") or "").strip()
+                if len(nome) < 2:
+                    raise dom.Erro("informe o nome da empresa")
+                db.execute("UPDATE usuarios SET nome = ?, cidade = ? WHERE id = ?",
+                           (nome, cidade, empresa["id"]))
+                return self.redirecionar(
+                    "/empresa/configuracoes?aviso=Dados+da+empresa+atualizados")
+            corpo = f"""
+            <h1>Minha empresa</h1>
+            {tpl.form_imagem("/empresa/logo", "/empresa/logo/remover",
+                             token_csrf, "Logo da empresa", empresa, "logo")}
+            <form method="post" action="/empresa/configuracoes" class="cartao form">
+              {tpl.csrf(token_csrf)}
+              {tpl.campo("Nome da empresa", "nome", empresa["nome"], obrigatorio=True)}
+              {tpl.campo("Cidade", "cidade", empresa["cidade"])}
+              <p class="meta">Telefone (login): {esc(empresa['telefone'])} ·
+              CPF do responsável: {esc(dom.mascarar_cpf(empresa.get('cpf')))}</p>
+              <button class="btn" type="submit">Salvar dados</button>
+            </form>"""
+            return self.pagina(ctx, "Minha empresa", corpo)
+        if caminho == "/empresa/logo" and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            imagem = self.imagem_enviada(ctx, form)
+            if imagem is None:
+                raise dom.Erro("escolha uma imagem para enviar")
+            dom.salvar_imagem(db, empresa, imagem)
+            return self.redirecionar("/empresa/configuracoes?aviso=Logo+atualizada")
+        if caminho == "/empresa/logo/remover" and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            dom.remover_imagem(db, empresa)
+            return self.redirecionar("/empresa/configuracoes?aviso=Logo+removida")
         m = re.match(r"^/empresa/prioritarios/(\d+)/remover$", caminho)
         if m and metodo == "POST":
             self.conferir_csrf(ctx, form)
@@ -358,7 +450,11 @@ class App:
             disponiveis = dom.diarias_disponiveis(db, freelancer["id"])
             minhas = dom.minhas_diarias(db, freelancer["id"])
             corpo = f"""
-            <h1>Olá, {esc(freelancer['nome'].split()[0])}</h1>
+            <h1 class="com-avatar">{tpl.avatar(freelancer['nome'],
+                freelancer['id'], "foto", freelancer.get("tem_imagem"),
+                freelancer.get("imagem_em"),
+                classe="avatar avatar-grande")}
+            Olá, {esc(freelancer['nome'].split()[0])}</h1>
             <div class="numeros">
               <div><strong>{len(disponiveis)}</strong><span>diárias abertas pra você</span></div>
               <div><strong>{len(minhas['aguardando'])}</strong><span>aguardando confirmação</span></div>
@@ -425,7 +521,11 @@ class App:
                     cards += f"""<article class="cartao diaria">
                       <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
                       <span class="valor">{tpl.dinheiro(d['valor_centavos'])}</span></div>
-                      <p class="meta"><strong>{esc(d['empresa_nome'])}</strong> ·
+                      <p class="meta empresa-linha">{tpl.avatar(
+                          d['empresa_nome'], d['empresa_id'], "logo",
+                          d.get("empresa_tem_logo"), d.get("empresa_logo_em"),
+                          classe="avatar avatar-mini")}
+                      <strong>{esc(d['empresa_nome'])}</strong> ·
                       {tpl.data_br(d['data'])} · {tpl.hora(d['inicio'])}–{tpl.hora(d['termino'])} ·
                       {esc(d['cidade'])}</p>
                       <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(d['meu_status'], d['meu_status'])}</span>
@@ -449,6 +549,8 @@ class App:
                 return self.redirecionar("/perfil?aviso=Perfil+atualizado")
             corpo = f"""
             <h1>Meu perfil</h1>
+            {tpl.form_imagem("/perfil/foto", "/perfil/foto/remover",
+                             token_csrf, "Foto de perfil", freelancer, "foto")}
             <form method="post" action="/perfil" class="cartao form">
               {tpl.csrf(token_csrf)}
               {tpl.campo("Nome completo", "nome", freelancer["nome"], obrigatorio=True)}
@@ -458,6 +560,17 @@ class App:
               <button class="btn" type="submit">Salvar</button>
             </form>"""
             return self.pagina(ctx, "Perfil", corpo)
+        if caminho == "/perfil/foto" and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            imagem = self.imagem_enviada(ctx, form)
+            if imagem is None:
+                raise dom.Erro("escolha uma imagem para enviar")
+            dom.salvar_imagem(db, freelancer, imagem)
+            return self.redirecionar("/perfil?aviso=Foto+atualizada")
+        if caminho == "/perfil/foto/remover" and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            dom.remover_imagem(db, freelancer)
+            return self.redirecionar("/perfil?aviso=Foto+removida")
         return self.pagina(ctx, "Não encontrado", "<h1>Página não encontrada</h1>", status=404)
 
     # ---------------------------------------------------------------- admin
@@ -536,6 +649,48 @@ class _Redirecionar(Exception):
         self.destino = destino
 
 
+CORPO_MAX_BYTES = 3 * 1024 * 1024  # imagem já reduzida + campos do formulário
+
+
+def _parse_multipart(bruto, content_type):
+    """Parser multipart/form-data mínimo: devolve (form, arquivos).
+
+    arquivos: {nome: (filename, content_type, bytes)}. Sem biblioteca
+    externa e sem gravar nada em disco.
+    """
+    m = re.search(r'boundary="?([^";]+)"?', content_type or "")
+    if not m:
+        return {}, {}
+    fronteira = b"--" + m.group(1).encode()
+    form, arquivos = {}, {}
+    for parte in bruto.split(fronteira):
+        if not parte or parte in (b"--", b"--\r\n", b"\r\n"):
+            continue
+        if parte.startswith(b"\r\n"):
+            parte = parte[2:]
+        if parte.endswith(b"--"):
+            parte = parte[:-2]
+        if parte.endswith(b"\r\n"):
+            parte = parte[:-2]
+        cabecalho, _, conteudo = parte.partition(b"\r\n\r\n")
+        if not _:
+            continue
+        texto_cab = cabecalho.decode("utf-8", "replace")
+        nome_m = re.search(r'name="([^"]+)"', texto_cab)
+        if not nome_m:
+            continue
+        nome = nome_m.group(1)
+        arquivo_m = re.search(r'filename="([^"]*)"', texto_cab)
+        if arquivo_m is not None:
+            tipo_m = re.search(r"Content-Type:\s*([^\r\n]+)", texto_cab, re.I)
+            arquivos[nome] = (arquivo_m.group(1),
+                              tipo_m.group(1).strip() if tipo_m else "",
+                              conteudo)
+        else:
+            form[nome] = conteudo.decode("utf-8", "replace")
+    return form, arquivos
+
+
 def criar_handler(app):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -554,14 +709,30 @@ def criar_handler(app):
         def _atender(self, metodo):
             parsed = urlparse(self.path)
             query = parse_qs(parsed.query)
-            form = {}
+            form, arquivos = {}, {}
             if metodo == "POST":
                 tamanho = int(self.headers.get("Content-Length") or 0)
-                bruto = self.rfile.read(tamanho).decode("utf-8", "replace")
-                form = {k: v[0] for k, v in parse_qs(bruto).items()}
+                if tamanho > CORPO_MAX_BYTES:
+                    self.rfile.read(min(tamanho, CORPO_MAX_BYTES))
+                    status, tipo = 413, "text/html; charset=utf-8"
+                    corpo = ("<h1>Arquivo muito grande</h1><p>Envie uma imagem "
+                             "menor — o limite é 512 KB.</p>").encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", tipo)
+                    self.send_header("Content-Length", str(len(corpo)))
+                    self.end_headers()
+                    self.wfile.write(corpo)
+                    return
+                bruto_bytes = self.rfile.read(tamanho)
+                tipo_envio = self.headers.get("Content-Type") or ""
+                if tipo_envio.startswith("multipart/form-data"):
+                    form, arquivos = _parse_multipart(bruto_bytes, tipo_envio)
+                else:
+                    bruto = bruto_bytes.decode("utf-8", "replace")
+                    form = {k: v[0] for k, v in parse_qs(bruto).items()}
             try:
                 status, tipo, corpo, headers = app.tratar(
-                    metodo, parsed.path, query, form, self._cookies())
+                    metodo, parsed.path, query, form, self._cookies(), arquivos)
             except Exception as e:  # nunca derruba o servidor
                 # Página e log genéricos: str(e) pode conter URL, token ou
                 # senha (ex.: exceção de rede do cliente Turso). Só o tipo.

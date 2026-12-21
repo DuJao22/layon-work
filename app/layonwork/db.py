@@ -6,6 +6,7 @@ Dois motores, mesma interface e mesmo SQL (SQLite):
 
 Nenhum segredo vive no código: tudo vem de variáveis de ambiente.
 """
+import base64
 import json
 import os
 import sqlite3
@@ -71,6 +72,10 @@ def _turso_arg(value):
         return {"type": "integer", "value": str(value)}
     if isinstance(value, float):
         return {"type": "float", "value": value}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # BLOB (logo/foto) via Hrana: base64, nunca texto.
+        return {"type": "blob",
+                "base64": base64.b64encode(bytes(value)).decode("ascii")}
     return {"type": "text", "value": str(value)}
 
 
@@ -84,6 +89,8 @@ def _turso_value(cell):
         return int(cell["value"])
     if t == "float":
         return float(cell["value"])
+    if t == "blob":
+        return base64.b64decode(cell.get("base64") or "")
     return cell.get("value")
 
 
@@ -214,6 +221,15 @@ SCHEMA = [
         bloqueado INTEGER NOT NULL DEFAULT 0,
         consentimento_lgpd INTEGER NOT NULL DEFAULT 0,
         criado_em TEXT NOT NULL
+    )""",
+    # Logo da empresa / foto do freelancer: BLOB no banco (o disco do
+    # Render free é efêmero). Uma imagem por usuário; o tipo (logo x foto)
+    # vem do perfil do dono. Migração idempotente via IF NOT EXISTS.
+    """CREATE TABLE IF NOT EXISTS imagens_perfil (
+        usuario_id INTEGER PRIMARY KEY REFERENCES usuarios(id),
+        mime TEXT NOT NULL,
+        dados BLOB NOT NULL,
+        atualizado_em TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS sessoes (
         token TEXT PRIMARY KEY,

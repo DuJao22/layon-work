@@ -45,6 +45,7 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
     if papel == "empresa":
         nav = _nav([("/empresa", "Início"), ("/empresa/diarias", "Minhas diárias"),
                     ("/empresa/prioritarios", "Prioritários"),
+                    ("/empresa/configuracoes", "Empresa"),
                     ("/notificacoes", f"Avisos{f' ({nao_lidas})' if nao_lidas else ''}")])
     elif papel == "freelancer":
         nav = _nav([("/freelancer", "Início"), ("/diarias", "Encontrar diárias"),
@@ -56,7 +57,17 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
     conta = ""
     if usuario or papel == "admin":
         nome = esc(usuario["nome"]) if usuario else "Admin geral"
-        conta = f'<span class="conta">{nome}</span><a class="sair" href="/sair">Sair</a>'
+        foto = ""
+        if usuario:
+            tipo_midia = "logo" if usuario["tipo"] == "empresa" else "foto"
+            destino = ("/empresa/configuracoes" if usuario["tipo"] == "empresa"
+                       else "/perfil")
+            foto = (f'<a href="{destino}" aria-label="Meu perfil">'
+                    + avatar(usuario["nome"], usuario["id"], tipo_midia,
+                             usuario.get("tem_imagem"),
+                             usuario.get("imagem_em"),
+                             classe="avatar avatar-mini") + "</a>")
+        conta = f'{foto}<span class="conta">{nome}</span><a class="sair" href="/sair">Sair</a>'
     else:
         conta = '<a href="/login">Entrar</a><a class="btn btn-mini" href="/cadastro">Criar conta</a>'
     flash = ""
@@ -104,6 +115,72 @@ def csrf(token):
     return f'<input type="hidden" name="csrf" value="{esc(token)}">'
 
 
+def iniciais(nome):
+    partes = [p for p in (nome or "").split()
+              if p.lower() not in ("de", "da", "do", "das", "dos", "e")]
+    if not partes:
+        return "?"
+    if len(partes) == 1:
+        return partes[0][:2].upper()
+    return (partes[0][0] + partes[-1][0]).upper()
+
+
+def avatar(nome, usuario_id, tipo_midia, tem_imagem=False, versao=None,
+           classe="avatar"):
+    """Foto/logo se houver; senão avatar bonito com as iniciais."""
+    if tem_imagem:
+        v = f"?v={esc(str(versao))}" if versao else ""
+        return (f'<img class="{classe}" src="/midia/{tipo_midia}/{usuario_id}{v}" '
+                f'alt="{esc(nome)}" loading="lazy">')
+    return (f'<span class="{classe} avatar-iniciais" '
+            f'aria-label="{esc(nome)}">{esc(iniciais(nome))}</span>')
+
+
+def _seletor_imagem(rotulo, dica):
+    """Input de arquivo + pré-visualização; o JS recorta quadrado,
+    reduz para ~512px e preenche o campo oculto em base64."""
+    return f"""
+  <label class="campo"><span>{esc(rotulo)}</span>
+    <input type="file" name="imagem" accept="image/jpeg,image/png,image/webp"
+           data-imagem-input>
+    <small>{esc(dica)}</small></label>
+  <img class="imagem-preview" data-imagem-preview alt="Pré-visualização" hidden>
+  <p class="imagem-erro" data-imagem-erro role="alert" hidden></p>
+  <input type="hidden" name="imagem_base64" value="">"""
+
+
+def form_imagem(acao_salvar, acao_remover, token, rotulo, usuario, tipo_midia):
+    tem = bool(usuario.get("tem_imagem"))
+    remover = ""
+    if tem:
+        remover = f"""
+    <form method="post" action="{acao_remover}" class="inline"
+          onsubmit="return confirm('Remover a imagem atual?')">
+      {csrf(token)}<button class="btn btn-claro" type="submit">Remover</button>
+    </form>"""
+    return f"""
+<section class="cartao">
+  <h2>{esc(rotulo)}</h2>
+  <div class="imagem-atual">
+    {avatar(usuario["nome"], usuario["id"], tipo_midia, tem,
+            usuario.get("imagem_em"), classe="avatar avatar-grande")}
+    <p class="meta">{'Imagem atual — aparece para quem vê seu perfil.'
+                      if tem else 'Sem imagem ainda — mostramos suas iniciais.'}</p>
+  </div>
+  <form method="post" action="{acao_salvar}" enctype="multipart/form-data"
+        class="form" data-imagem-form>
+    {csrf(token)}
+    {_seletor_imagem("Trocar imagem" if tem else "Enviar imagem",
+                     "JPG, PNG ou WebP. A gente recorta quadrado e reduz "
+                     "antes de enviar (limite de 512 KB).")}
+    <div class="acoes-imagem">
+      <button class="btn" type="submit">{'Trocar e salvar' if tem else 'Salvar imagem'}</button>
+      {remover}
+    </div>
+  </form>
+</section>"""
+
+
 def landing():
     return """
 <section class="hero">
@@ -139,7 +216,7 @@ def form_cadastro(tipo, valores=None):
   <a href="/cadastro?tipo=empresa"{aba_emp}>Empresa</a>
   <a href="/cadastro?tipo=freelancer"{aba_free}>Freelancer</a>
 </div>
-<form method="post" action="/cadastro" class="cartao form">
+<form method="post" action="/cadastro" enctype="multipart/form-data" class="cartao form" data-imagem-form>
   <input type="hidden" name="tipo" value="{esc(tipo)}">
   {campo(rotulo_nome, "nome", v.get("nome", ""), obrigatorio=True)}
   {campo("Telefone / WhatsApp", "telefone", v.get("telefone", ""), tipo="tel",
@@ -150,6 +227,10 @@ def form_cadastro(tipo, valores=None):
          inputmode="numeric", placeholder="000.000.000-00", maxlength="14",
          **{"data-mascara": "cpf", "autocomplete": "off"})}
   {campo("Cidade", "cidade", v.get("cidade", ""), obrigatorio=True)}
+  {_seletor_imagem("Logo da empresa (opcional)" if tipo == "empresa"
+                   else "Foto de perfil (opcional)",
+                   "Pode deixar para depois — o cadastro não trava sem imagem. "
+                   "JPG, PNG ou WebP, reduzida antes de enviar.")}
   {campo("Senha", "senha", "", tipo="password", obrigatorio=True,
          dica="Pelo menos 6 caracteres.")}
   <label class="check"><input type="checkbox" name="consentimento" value="1" required>
@@ -241,7 +322,10 @@ def card_diaria_freelancer(d, token):
 <article class="cartao diaria">
   <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
   <span class="valor">{dinheiro(d['valor_centavos'])}</span></div>
-  <p class="meta"><strong>{esc(d['empresa_nome'])}</strong> · {esc(d['categoria'])}</p>
+  <p class="meta empresa-linha">{avatar(d['empresa_nome'], d['empresa_id'],
+        "logo", d.get("empresa_tem_logo"), d.get("empresa_logo_em"),
+        classe="avatar avatar-mini")}<strong>{esc(d['empresa_nome'])}</strong>
+  · {esc(d['categoria'])}</p>
   <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['termino'])} ·
   {esc(d['cidade'])}{(' · ' + esc(d['local'])) if d['local'] else ''}</p>
   <p class="meta">{d['vagas_restantes']} vaga(s) restante(s) de {d['vagas']}</p>

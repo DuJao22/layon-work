@@ -169,8 +169,93 @@ def cadastrar(db, tipo, nome, telefone, cpf, cidade, senha, consentimento):
 
 
 def buscar_usuario(db, uid):
-    linhas = db.query("SELECT * FROM usuarios WHERE id = ?", (uid,))
+    linhas = db.query(
+        "SELECT u.*, (i.usuario_id IS NOT NULL) AS tem_imagem, "
+        "i.atualizado_em AS imagem_em FROM usuarios u "
+        "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id WHERE u.id = ?",
+        (uid,))
     return linhas[0] if linhas else None
+
+
+# ------------------------------------------------------- logo / foto perfil
+
+IMAGEM_MAX_BYTES = 512 * 1024
+
+
+def validar_imagem(dados):
+    """Valida a imagem pela assinatura (magic bytes), nunca pela extensão
+    ou pelo Content-Type declarado. Retorna o MIME real. SVG é rejeitado
+    de propósito (pode carregar script)."""
+    if not dados:
+        raise Erro("escolha uma imagem para enviar")
+    if len(dados) > IMAGEM_MAX_BYTES:
+        raise Erro("imagem muito grande — o limite é 512 KB. "
+                   "Escolha uma foto menor ou deixe o app reduzir para você")
+    if dados[:3] == b"\xff\xd8\xff" and dados[-2:] == b"\xff\xd9":
+        return "image/jpeg"
+    if (dados[:8] == b"\x89PNG\r\n\x1a\n" and len(dados) >= 24
+            and dados[12:16] == b"IHDR"):
+        return "image/png"
+    if len(dados) >= 16 and dados[:4] == b"RIFF" and dados[8:12] == b"WEBP":
+        return "image/webp"
+    inicio = dados[:256].lstrip().lower()
+    if inicio.startswith(b"<svg") or (inicio.startswith(b"<?xml")
+                                      and b"<svg" in inicio):
+        raise Erro("SVG não é aceito — envie a imagem em JPG, PNG ou WebP")
+    raise Erro("arquivo não é uma imagem válida — envie JPG, PNG ou WebP")
+
+
+def salvar_imagem(db, usuario, dados):
+    """Grava (ou troca) a logo/foto do próprio usuário. Só o dono: a rota
+    usa sempre o id da sessão, nunca um id vindo do formulário."""
+    mime = validar_imagem(dados)
+    db.execute(
+        "INSERT INTO imagens_perfil (usuario_id, mime, dados, atualizado_em) "
+        "VALUES (?,?,?,?) ON CONFLICT(usuario_id) DO UPDATE SET "
+        "mime = excluded.mime, dados = excluded.dados, "
+        "atualizado_em = excluded.atualizado_em",
+        (usuario["id"], mime, bytes(dados), fmt_dt(agora())))
+    # Auditoria registra só o evento — nunca a imagem nem metadados dela.
+    auditar(db, usuario["id"],
+            "logo_atualizada" if usuario["tipo"] == "empresa" else "foto_atualizada")
+    return mime
+
+
+def remover_imagem(db, usuario):
+    afetadas, _ = db.execute(
+        "DELETE FROM imagens_perfil WHERE usuario_id = ?", (usuario["id"],))
+    if afetadas:
+        auditar(db, usuario["id"],
+                "logo_removida" if usuario["tipo"] == "empresa" else "foto_removida")
+    return bool(afetadas)
+
+
+def buscar_imagem(db, usuario_id):
+    linhas = db.query(
+        "SELECT mime, dados, atualizado_em FROM imagens_perfil "
+        "WHERE usuario_id = ?", (usuario_id,))
+    if not linhas:
+        return None
+    linha = linhas[0]
+    return linha["mime"], bytes(linha["dados"]), linha["atualizado_em"]
+
+
+def pode_ver_foto(db, quem, freelancer_id):
+    """Foto do freelancer: ele mesmo, o admin, ou a empresa dona de uma
+    diária em que ele demonstrou interesse (mesma regra do telefone)."""
+    if quem == "admin":
+        return True
+    if not quem:
+        return False
+    if quem["id"] == freelancer_id:
+        return True
+    if quem["tipo"] != "empresa":
+        return False
+    return bool(db.query(
+        "SELECT 1 FROM interesses i JOIN diarias d ON d.id = i.diaria_id "
+        "WHERE i.freelancer_id = ? AND d.empresa_id = ? "
+        "AND i.status IN ('interessado','confirmado') LIMIT 1",
+        (freelancer_id, quem["id"])))
 
 
 def autenticar(db, telefone, senha):
@@ -290,8 +375,12 @@ def publicar_diaria(db, empresa_id, dados):
 
 def buscar_diaria(db, diaria_id):
     linhas = db.query(
-        "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
-        "JOIN usuarios u ON u.id = d.empresa_id WHERE d.id = ?", (diaria_id,))
+        "SELECT d.*, u.nome AS empresa_nome, "
+        "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
+        "i.atualizado_em AS empresa_logo_em FROM diarias d "
+        "JOIN usuarios u ON u.id = d.empresa_id "
+        "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
+        "WHERE d.id = ?", (diaria_id,))
     return linhas[0] if linhas else None
 
 
@@ -604,9 +693,12 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
     return db.query(
         "SELECT i.*, u.nome AS freelancer_nome, u.telefone AS freelancer_telefone, "
         "u.cidade AS freelancer_cidade, "
+        "(im.usuario_id IS NOT NULL) AS freelancer_tem_foto, "
+        "im.atualizado_em AS freelancer_foto_em, "
         "EXISTS (SELECT 1 FROM prioritarios p WHERE p.empresa_id = ? "
         "        AND p.freelancer_id = i.freelancer_id) AS prioritario "
         "FROM interesses i JOIN usuarios u ON u.id = i.freelancer_id "
+        "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
         "WHERE i.diaria_id = ? ORDER BY i.criado_em", (empresa_id, diaria_id))
 
 
@@ -614,8 +706,11 @@ def interessados_da_diaria(db, empresa_id, diaria_id):
 
 def diarias_da_empresa(db, empresa_id):
     diarias = db.query(
-        "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
+        "SELECT d.*, u.nome AS empresa_nome, "
+        "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
+        "i.atualizado_em AS empresa_logo_em FROM diarias d "
         "JOIN usuarios u ON u.id = d.empresa_id "
+        "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
         "WHERE d.empresa_id = ? ORDER BY d.data, d.inicio", (empresa_id,))
     for d in diarias:
         d["contagens"] = contagens(db, d["id"])
@@ -629,8 +724,11 @@ def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None):
     momento = momento or agora()
     filtros = filtros or {}
     diarias = db.query(
-        "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
+        "SELECT d.*, u.nome AS empresa_nome, "
+        "(i.usuario_id IS NOT NULL) AS empresa_tem_logo, "
+        "i.atualizado_em AS empresa_logo_em FROM diarias d "
         "JOIN usuarios u ON u.id = d.empresa_id "
+        "LEFT JOIN imagens_perfil i ON i.usuario_id = u.id "
         "WHERE d.status = 'ativa' AND d.inicio > ? ORDER BY d.data, d.inicio",
         (fmt_dt(momento),))
     resultado = []
@@ -678,9 +776,12 @@ def diarias_disponiveis(db, freelancer_id, filtros=None, momento=None):
 def minhas_diarias(db, freelancer_id):
     linhas = db.query(
         "SELECT i.status AS meu_status, i.criado_em AS interesse_em, d.*, "
-        "u.nome AS empresa_nome FROM interesses i "
+        "u.nome AS empresa_nome, "
+        "(im.usuario_id IS NOT NULL) AS empresa_tem_logo, "
+        "im.atualizado_em AS empresa_logo_em FROM interesses i "
         "JOIN diarias d ON d.id = i.diaria_id "
         "JOIN usuarios u ON u.id = d.empresa_id "
+        "LEFT JOIN imagens_perfil im ON im.usuario_id = u.id "
         "WHERE i.freelancer_id = ? ORDER BY d.data DESC, d.inicio DESC",
         (freelancer_id,))
     grupos = {"aguardando": [], "confirmadas": [], "encerradas": []}
