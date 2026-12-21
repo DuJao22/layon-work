@@ -96,7 +96,7 @@ def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, err
 <link rel="preload" href="/static/style.css?v={ASSET_VERSAO}" as="style">
 <link rel="stylesheet" href="/static/style.css?v={ASSET_VERSAO}"></head>
 <body>
-<header class="topo"><a class="logo" href="/">Layon<span>Work</span></a>
+<header class="topo"><a class="logo" href="/">{logo_svg("logo-svg logo-svg-topo", "topo")}Layon<span>Work</span></a>
 <div class="topo-conta">{conta}</div></header>
 <main class="pagina">{flash}{corpo}</main>
 {nav}
@@ -205,14 +205,84 @@ def form_imagem(acao_salvar, acao_remover, token, rotulo, usuario, tipo_midia):
 </section>"""
 
 
+def logo_svg(classe="logo-svg", sufixo="a", animada=False):
+    """Marca do Layon Work em SVG inline vetorial — mesma identidade dos
+    ícones do PWA (pwa.py): quadrado índigo em degradê, círculo âmbar e
+    "L" branco. Na versão animada (intro), o anel âmbar é traçado e o
+    "L" é desenhado por stroke antes de preencher."""
+    gid = f"logo-grad-{sufixo}"
+    if animada:
+        desenho = f"""
+    <circle class="abertura-anel" cx="120" cy="120" r="86" fill="none"
+      stroke="#f59e0b" stroke-width="5" stroke-linecap="round"/>
+    <rect x="62" y="62" width="116" height="116" rx="30"
+      fill="url(#{gid})"/>
+    <circle class="abertura-disco" cx="120" cy="120" r="42" fill="#f59e0b"/>
+    <path class="abertura-l" d="M104 92v48h34" fill="none" stroke="#fff"
+      stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>"""
+    else:
+        desenho = f"""
+    <rect x="8" y="8" width="224" height="224" rx="52" fill="url(#{gid})"/>
+    <circle cx="120" cy="120" r="82" fill="#f59e0b"/>
+    <path d="M94 66v108h62" fill="none" stroke="#fff" stroke-width="30"
+      stroke-linecap="round" stroke-linejoin="round"/>"""
+    return f"""<svg class="{classe}" viewBox="0 0 240 240" role="img"
+  aria-label="Logo do Layon Work" focusable="false"><defs>
+  <linearGradient id="{gid}" x1="0" y1="0" x2="1" y2="1">
+  <stop offset="0" stop-color="#2b2a6b"/><stop offset="1" stop-color="#4338ca"/>
+  </linearGradient></defs>{desenho}</svg>"""
+
+
+def abertura():
+    """Intro de marca (splash) da landing deslogada e da abertura do app
+    instalado. Referências 21st.dev (código próprio, zero biblioteca):
+    Bracket Lock Logo Preloader #48312 (moldura de brackets travando na
+    marca), Vertical Cut Reveal #18595 (nome letra a letra com wipe
+    vertical) e Text Reveal #23571 (tagline surgindo de blur com stagger).
+
+    Não irrita nem prende: só na primeira visita da sessão
+    (sessionStorage; cada abertura do PWA é uma sessão nova), ~2s, com
+    botão Pular e toque/clique para pular. O script inline logo após a
+    cortina a remove antes da pintura se já foi vista ou se o usuário
+    prefere movimento reduzido; sem JS, a animação CSS a dissolve
+    sozinha; e há timeout de segurança no app.js. O hero já nasce
+    pronto por baixo."""
+    letras = "".join(
+        f'<span style="--i:{i}" aria-hidden="true">{esc(c)}</span>'
+        if c != " " else '<span class="abertura-espaco" aria-hidden="true"></span>'
+        for i, c in enumerate("Layon Work"))
+    return f"""
+<div class="abertura" data-abertura role="presentation">
+  <button class="abertura-pular" type="button" data-abertura-pular>Pular</button>
+  <div class="abertura-palco">
+    <div class="abertura-moldura" aria-hidden="true">
+      <i class="abertura-canto abertura-canto-tl"></i>
+      <i class="abertura-canto abertura-canto-tr"></i>
+      <i class="abertura-canto abertura-canto-bl"></i>
+      <i class="abertura-canto abertura-canto-br"></i>
+      {logo_svg("logo-svg abertura-logo", "abertura", animada=True)}
+      <i class="abertura-brilho"></i>
+    </div>
+    <p class="abertura-nome" aria-label="Layon Work">{letras}</p>
+    <p class="abertura-tagline">Diárias com prioridade</p>
+    <div class="abertura-progresso" aria-hidden="true"><i></i></div>
+  </div>
+</div>
+<script>(function(){{var a=document.querySelector("[data-abertura]");
+try{{if(sessionStorage.getItem("layon-intro")||
+matchMedia("(prefers-reduced-motion: reduce)").matches){{a.remove();return;}}
+sessionStorage.setItem("layon-intro","1");}}catch(e){{}}
+setTimeout(function(){{if(a&&a.parentNode)a.remove();}},3600);}})();</script>"""
+
+
 def landing():
-    """Intro cinematográfica (referência 21st.dev: Cinematic Landing Hero
-    #11494 — coreografia em estágios no scroll, sticky; apoio: Shape
-    Landing Hero #524, formas/cor). Implementação própria, só CSS + JS
-    leve: o conteúdo nasce visível (sem JS ou com prefers-reduced-motion
-    nada fica escondido) e o CTA está na primeira tela, sem esperar
-    animação nenhuma."""
-    return """
+    """Abertura de marca (splash com a logo, ~2s, só 1x por sessão) e,
+    por baixo já pronto, o hero cinematográfico de sempre (referência
+    21st.dev: Cinematic Landing Hero #11494 + Shape Landing Hero #524;
+    implementação própria, só CSS + JS leve). Sem JS ou com
+    prefers-reduced-motion nada fica escondido e o CTA está na primeira
+    tela, sem esperar animação nenhuma."""
+    return abertura() + """
 <section class="intro" data-intro aria-label="Apresentação do Layon Work">
   <div class="intro-formas" aria-hidden="true">
     <i class="intro-blob intro-blob-a" data-parallax="18"></i>
@@ -221,7 +291,8 @@ def landing():
     <i class="intro-grade"></i>
   </div>
   <div class="intro-conteudo">
-    <p class="intro-marca intro-estagio" style="--d:.05s">Layon<span>Work</span></p>
+    <p class="intro-marca intro-estagio" style="--d:.05s">""" + logo_svg(
+        "logo-svg logo-svg-hero", "hero") + """Layon<span>Work</span></p>
     <p class="selo intro-estagio" style="--d:.18s">Diárias de trabalho, sem complicação</p>
     <h1 class="intro-estagio" style="--d:.3s">Diária publicada.<br>
     <em>Prioritários primeiro.</em></h1>
