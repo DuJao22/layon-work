@@ -410,16 +410,51 @@
   document.addEventListener("visibilitychange", atualizar);
 })();
 
-// Intro cinematográfica da landing: estágios de entrada, reveal no
+// Abertura de marca (intro com a logo): cortina curta (~2s) só na
+// primeira visita da sessão — o script inline já a removeu se repetida
+// ou com movimento reduzido. Pular por botão, toque/clique ou Esc;
+// timeout de segurança garante que nunca prende ninguém. Ao sair,
+// avisa o hero para começar os estágios de entrada.
+(function () {
+  var abertura = document.querySelector("[data-abertura]");
+  if (!abertura) return;
+  var saiu = false;
+  function sair() {
+    if (saiu) return;
+    saiu = true;
+    abertura.classList.add("abertura-saindo");
+    document.dispatchEvent(new CustomEvent("layon:abertura-fim"));
+    setTimeout(function () { abertura.remove(); }, 500);
+  }
+  abertura.addEventListener("click", sair);
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") sair();
+  });
+  setTimeout(sair, 2050);
+})();
+
+// Hero cinematográfico da landing: estágios de entrada, reveal no
 // scroll e parallax leve das formas. Só roda sem prefers-reduced-motion;
 // sem JS (ou com movimento reduzido) o conteúdo já nasce visível e o CTA
-// nunca espera animação.
+// nunca espera animação. Com a abertura de marca na tela, os estágios
+// esperam a cortina sair para serem vistos.
 (function () {
   var intro = document.querySelector("[data-intro]");
   if (!intro) return;
   var reduzido = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (reduzido) return;
-  intro.classList.add("intro-animando");
+  if (document.querySelector("[data-abertura]")) {
+    var comecou = false;
+    var comecar = function () {
+      if (comecou) return;
+      comecou = true;
+      intro.classList.add("intro-animando");
+    };
+    document.addEventListener("layon:abertura-fim", comecar);
+    setTimeout(comecar, 2600);  // segurança: nunca espera para sempre
+  } else {
+    intro.classList.add("intro-animando");
+  }
 
   var alvos = document.querySelectorAll("[data-revelar]");
   if ("IntersectionObserver" in window && alvos.length) {
