@@ -1,0 +1,10 @@
+# segredos e dados locais — nunca versionar
+.env
+*.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.venv/
