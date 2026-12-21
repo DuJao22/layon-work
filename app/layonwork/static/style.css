@@ -116,3 +116,19 @@ legend{font-weight:700;color:var(--indigo);padding:0 .4rem}
   .acoes{flex-direction:row}
   .acoes .btn-grande{width:auto;flex:1}
 }
+/* logo da empresa / foto do freelancer */
+.avatar{display:inline-flex;align-items:center;justify-content:center;
+  width:44px;height:44px;border-radius:50%;object-fit:cover;flex:none;
+  background:linear-gradient(145deg,var(--indigo),var(--indigo-2));
+  color:#fff;font-weight:800;font-size:1rem;vertical-align:middle;
+  border:2px solid #fff;box-shadow:var(--sombra)}
+.avatar-mini{width:32px;height:32px;font-size:.8rem}
+.avatar-grande{width:84px;height:84px;font-size:1.7rem;border-radius:22px}
+.avatar-iniciais{letter-spacing:.03em}
+.com-avatar{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap}
+.empresa-linha{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.imagem-atual{display:flex;align-items:center;gap:1rem;margin-bottom:1rem}
+.imagem-preview{width:128px;height:128px;object-fit:cover;border-radius:18px;
+  border:2px solid var(--ambar);box-shadow:var(--sombra)}
+.imagem-erro{color:var(--alerta);font-weight:600;margin:0}
+.acoes-imagem{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap}
