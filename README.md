@@ -35,6 +35,7 @@ tests/
   test_evolucao.py        performance, PWA, avaliações, push e sino
   test_vapid_auto.py      VAPID gerado/persistido sozinho, sem configurar
   test_admin_dashboard.py dashboard do admin: KPIs, presença, funil, série
+  test_presenca_intro.py  intro cinematográfica, presença, pagamento, faltas
 tools/
   gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
@@ -150,6 +151,47 @@ Decisões que importam:
   sempre mascarados), diárias recentes, moderação de avaliações e
   categorias. Coluna `sessoes.ultima_atividade_em` entra por migração
   idempotente.
+- **Intro cinematográfica na landing** (pedido de João em 2026-12-21;
+  referência 21st.dev: Cinematic Landing Hero #11494 + Shape Landing
+  Hero #524, implementação própria, zero biblioteca): hero índigo+âmbar
+  com formas/gradientes animados, entrada em estágios (marca → promessa
+  "diária publicada, prioritários primeiro" → CTA → selos de confiança:
+  CPF validado, avaliação dos dois lados, notificação no telefone),
+  parallax leve das formas e reveal dos 3 passos no scroll
+  (IntersectionObserver). O conteúdo nasce visível — sem JS ou com
+  `prefers-reduced-motion` nada fica escondido e nenhuma animação roda;
+  o CTA está na primeira tela e usuário logado vai direto ao painel.
+  Landing medida local: 4.526 B (1.727 B com gzip).
+- **Lista de presença, contabilidade e bloqueio por faltas** (regras de
+  João em 2026-12-21, tudo no banco — tabelas `listas_presenca`,
+  `presencas` e `bloqueios_falta`, migrações idempotentes): a partir do
+  início da diária, a empresa abre a lista em
+  `/empresa/diarias/<id>/presenca` e marca cada confirmado como
+  **presente** ou **ausente** (pode corrigir antes de fechar). **A lista
+  não fecha se faltar alguém sem marcação** — o erro diz quantos faltam
+  e quem são; todos precisam estar pontuados. Fechar gera a
+  **contabilidade do pagamento**: presente = valor da diária a pagar,
+  ausente = R$ 0, com total da diária, financeiro da empresa
+  (`/empresa/financeiro`: a pagar/pago/por diária) e do freelancer
+  (a receber/recebido em Minhas diárias e perfil). A empresa marca
+  **pago** (registro informativo, sem processar pagamento) e o
+  freelancer **confirma o recebimento**. Depois de fechada, só o admin
+  corrige marcação (recalcula a conta, com auditoria). **Bloqueio por
+  faltas**: 3 ausências em listas fechadas bloqueiam o freelancer em
+  **todas as empresas** — 1º ciclo 7 dias, reincidência 14, 30, 60 e
+  90 dias (progressivo, documentado na interface); durante o bloqueio
+  não clica EU VOU nem é confirmado, com banner claro do motivo e do
+  prazo e selo para a empresa. Falta que já gerou bloqueio fica ligada
+  a ele e não gera outro sozinha; a contagem recomeça após cumprir o
+  bloqueio, com o histórico total visível (presenças, faltas,
+  comparecimento). Desistência avisada antes do início **não** é falta.
+  Admin vê bloqueios e presenças na dashboard (presenças, ausências,
+  comparecimento, bloqueados agora, a pagar/pago, listas pendentes),
+  desbloqueia manualmente e corrige presença, tudo com auditoria.
+  Notificações internas + push: ausência registrada, bloqueio (com
+  prazo), presença confirmada, pagamento marcado, recebimento
+  confirmado e lembrete de lista pendente para a empresa (uma vez por
+  dia/diária, sem cron).
 - **Carregamento rápido**: estáticos minificados e pré-comprimidos em
   memória na subida, URL versionada por hash com cache imutável de 1 ano +
   ETag/304, gzip de HTML/CSS/JS/JSON, keep-alive, preload do CSS, JS com
@@ -212,15 +254,18 @@ python3 -m unittest discover -s tests -v
 
 ## Escopo
 
-Etapa 1 + evoluções de 2026-12-21: cadastro (telefone + CPF obrigatório
-validado, logo/foto opcionais) e login por telefone, publicação de diária,
-prioritários, liberação em duas fases, EU VOU, confirmação manual,
-desistência, notificações internas com sino, **avaliações dos dois lados**,
+Etapa 1 + evoluções de 2026-12-21: **intro cinematográfica** na landing,
+cadastro (telefone + CPF obrigatório validado, logo/foto opcionais) e
+login por telefone, publicação de diária, prioritários, liberação em
+duas fases, EU VOU, confirmação manual, desistência, **lista de
+presença com contabilidade do pagamento e bloqueio progressivo por
+faltas**, notificações internas com sino, **avaliações dos dois lados**,
 **PWA instalável**, **Web Push**, carregamento otimizado e **dashboard
 dinâmica do admin geral** (KPIs reais, online agora, funil, gráfico,
-rankings, saúde do sistema + bloqueio, categorias e moderação).
+presenças/ausências/comparecimento/bloqueados/a pagar/pago, rankings,
+saúde do sistema + bloqueio, categorias e moderação).
 
 Fora por enquanto (etapas 2–3 do plano): confirmação automática,
-recorrências, agenda, lista de espera, presença/QR, financeiro,
-WhatsApp, planos. Recuperação de senha no MVP é manual pelo admin
-(sem SMS pago).
+recorrências, agenda, lista de espera, presença por QR Code, pagamento
+processado (a contabilidade é informativa), WhatsApp, planos.
+Recuperação de senha no MVP é manual pelo admin (sem SMS pago).
