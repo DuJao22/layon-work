@@ -104,7 +104,7 @@ class TestSalvarRemover(unittest.TestCase):
             "data": (agora + timedelta(hours=8)).strftime("%Y-%m-%d"),
             "inicio": (agora + timedelta(hours=8)).strftime("%H:%M"),
             "termino": (agora + timedelta(hours=14)).strftime("%H:%M"),
-            "valor": "150,00", "vagas": 1, "cidade": "Contagem",
+            "valor": "150,00", "prazo_pagamento_dias": 7, "vagas": 1, "cidade": "Contagem",
             "libera_prioritarios_em": dom.fmt_dt(agora - timedelta(hours=2))[:16],
             "libera_geral_em": dom.fmt_dt(agora - timedelta(hours=1))[:16]})
         dom.eu_vou(self.db, self.ana["id"], diaria["id"])
@@ -218,7 +218,7 @@ class TestMidiaHTTP(unittest.TestCase):
             "data": (agora + timedelta(hours=8)).strftime("%Y-%m-%d"),
             "inicio": (agora + timedelta(hours=8)).strftime("%H:%M"),
             "termino": (agora + timedelta(hours=14)).strftime("%H:%M"),
-            "valor": "150,00", "vagas": "2", "cidade": "Contagem",
+            "valor": "150,00", "prazo_pagamento_dias": 7, "vagas": "2", "cidade": "Contagem",
             "libera_prioritarios_em": dom.fmt_dt(agora - timedelta(hours=2))[:16],
             "libera_geral_em": dom.fmt_dt(agora - timedelta(hours=1))[:16]})
         diaria_id = int(re.search(r"/empresa/diarias/(\d+)", destino).group(1))

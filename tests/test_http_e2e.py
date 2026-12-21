@@ -102,7 +102,7 @@ class TestFluxoHTTP(unittest.TestCase):
             "csrf": csrf, "funcao": "Garçom para evento", "categoria": "Garçom",
             "data": inicio.strftime("%Y-%m-%d"), "inicio": inicio.strftime("%H:%M"),
             "termino": (inicio + timedelta(hours=6)).strftime("%H:%M"),
-            "valor": "150,00", "vagas": "1", "cidade": "Contagem", "local": "Eldorado",
+            "valor": "150,00", "prazo_pagamento_dias": 7, "vagas": "1", "cidade": "Contagem", "local": "Eldorado",
             "descricao": "Evento fechado",
             "libera_prioritarios_em": dom.fmt_dt(agora - timedelta(hours=1))[:16],
             "libera_geral_em": dom.fmt_dt(agora + timedelta(hours=2))[:16]})

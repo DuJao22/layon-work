@@ -47,7 +47,7 @@ def cenario(db, termino_passado=True):
     diaria = dom.publicar_diaria(db, empresa["id"], {
         "funcao": "Garçom", "categoria": "Garçom",
         "data": base.strftime("%Y-%m-%d"), "inicio": "14:00",
-        "termino": "22:00", "valor": "150,00", "vagas": 2,
+        "termino": "22:00", "valor": "150,00", "prazo_pagamento_dias": 7, "vagas": 2,
         "cidade": "Contagem",
         "libera_prioritarios_em": dom.fmt_dt(base - timedelta(days=2))[:16],
         "libera_geral_em": dom.fmt_dt(base - timedelta(days=2, hours=-1))[:16]})

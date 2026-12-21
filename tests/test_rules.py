@@ -50,7 +50,7 @@ class Base(unittest.TestCase):
             "data": inicio.strftime("%Y-%m-%d"),
             "inicio": inicio.strftime("%H:%M"),
             "termino": (inicio + timedelta(hours=6)).strftime("%H:%M"),
-            "valor": "150,00", "vagas": vagas, "cidade": "Contagem",
+            "valor": "150,00", "prazo_pagamento_dias": 7, "vagas": vagas, "cidade": "Contagem",
             "local": "Eldorado", "descricao": "Evento fechado",
             "libera_prioritarios_em": dom.fmt_dt(daqui(pri_h))[:16],
             "libera_geral_em": dom.fmt_dt(daqui(geral_h))[:16] if geral_h else "",
