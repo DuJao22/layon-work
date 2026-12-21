@@ -1,0 +1,249 @@
+"""Camada de banco do Layon Work.
+
+Dois motores, mesma interface e mesmo SQL (SQLite):
+- Turso (libSQL) via API HTTP, quando TURSO_URL + TURSO_TOKEN estão definidos.
+- SQLite local (arquivo), para desenvolvimento e testes.
+
+Nenhum segredo vive no código: tudo vem de variáveis de ambiente.
+"""
+import json
+import os
+import sqlite3
+import threading
+import urllib.request
+
+
+class DBError(Exception):
+    pass
+
+
+def _turso_arg(value):
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        return {"type": "integer", "value": str(int(value))}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    return {"type": "text", "value": str(value)}
+
+
+def _turso_value(cell):
+    if cell is None:
+        return None
+    t = cell.get("type")
+    if t == "null":
+        return None
+    if t == "integer":
+        return int(cell["value"])
+    if t == "float":
+        return float(cell["value"])
+    return cell.get("value")
+
+
+class TursoDB:
+    """Cliente mínimo da API HTTP do Turso/libSQL (pipeline Hrana v2)."""
+
+    nome = "turso"
+
+    def __init__(self, url, token):
+        base = url.strip()
+        if base.startswith("libsql://"):
+            base = "https://" + base[len("libsql://"):]
+        self.base = base.rstrip("/")
+        self.token = token.strip()
+
+    def _pipeline(self, statements):
+        reqs = [
+            {"type": "execute",
+             "stmt": {"sql": sql, "args": [_turso_arg(p) for p in params]}}
+            for sql, params in statements
+        ]
+        reqs.append({"type": "close"})
+        body = json.dumps({"requests": reqs}).encode()
+        req = urllib.request.Request(
+            self.base + "/v2/pipeline", data=body, method="POST",
+            headers={"Authorization": "Bearer " + self.token,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode())
+        except Exception as e:  # rede, HTTP, JSON
+            raise DBError(f"falha ao falar com o Turso: {e}") from e
+        results = []
+        for item in data.get("results", []):
+            if item.get("type") == "error":
+                raise DBError("erro do Turso: " + str(item.get("error")))
+            if item.get("type") == "ok" and item.get("response", {}).get("type") == "execute":
+                results.append(item["response"]["result"])
+        return results
+
+    def query(self, sql, params=()):
+        result = self._pipeline([(sql, params)])[0]
+        cols = [c["name"] for c in result.get("cols", [])]
+        return [dict(zip(cols, [_turso_value(c) for c in row]))
+                for row in result.get("rows", [])]
+
+    def execute(self, sql, params=()):
+        """Retorna (linhas_afetadas, ultimo_id)."""
+        result = self._pipeline([(sql, params)])[0]
+        last = result.get("last_insert_rowid")
+        return int(result.get("affected_row_count") or 0), (int(last) if last else None)
+
+    def executescript(self, statements):
+        self._pipeline([(s, ()) for s in statements])
+
+
+class LocalDB:
+    nome = "sqlite3-local"
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA journal_mode = WAL")
+
+    def query(self, sql, params=()):
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(params))
+            return [dict(r) for r in cur.fetchall()]
+
+    def execute(self, sql, params=()):
+        with self._lock:
+            cur = self._conn.execute(sql, tuple(params))
+            self._conn.commit()
+            return cur.rowcount, cur.lastrowid
+
+    def executescript(self, statements):
+        with self._lock:
+            for s in statements:
+                self._conn.execute(s)
+            self._conn.commit()
+
+
+def abrir_banco():
+    """Turso se configurado; senão SQLite local. Retorna (db, configurado)."""
+    turso_url = os.environ.get("TURSO_URL", "").strip()
+    turso_token = os.environ.get("TURSO_TOKEN", "").strip()
+    admin_ok = bool(os.environ.get("ADMIN_USUARIO", "").strip()
+                    and os.environ.get("ADMIN_SENHA", ""))
+    if turso_url and turso_token:
+        return TursoDB(turso_url, turso_token), bool(admin_ok)
+    path = os.environ.get("LAYONWORK_DB", "").strip() or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "layonwork-local.db")
+    return LocalDB(path), False
+
+
+SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS usuarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tipo TEXT NOT NULL CHECK (tipo IN ('empresa','freelancer')),
+        nome TEXT NOT NULL,
+        telefone TEXT NOT NULL UNIQUE,
+        cpf TEXT,
+        cidade TEXT NOT NULL DEFAULT '',
+        senha_hash TEXT NOT NULL,
+        bloqueado INTEGER NOT NULL DEFAULT 0,
+        consentimento_lgpd INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS sessoes (
+        token TEXT PRIMARY KEY,
+        usuario_id INTEGER,
+        papel TEXT NOT NULL,
+        criado_em TEXT NOT NULL,
+        expira_em TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS categorias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT NOT NULL UNIQUE,
+        ativa INTEGER NOT NULL DEFAULT 1
+    )""",
+    """CREATE TABLE IF NOT EXISTS diarias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER NOT NULL REFERENCES usuarios(id),
+        funcao TEXT NOT NULL,
+        categoria TEXT NOT NULL DEFAULT '',
+        data TEXT NOT NULL,
+        inicio TEXT NOT NULL,
+        termino TEXT NOT NULL,
+        valor_centavos INTEGER NOT NULL DEFAULT 0,
+        vagas INTEGER NOT NULL DEFAULT 1,
+        cidade TEXT NOT NULL DEFAULT '',
+        local TEXT NOT NULL DEFAULT '',
+        descricao TEXT NOT NULL DEFAULT '',
+        libera_prioritarios_em TEXT NOT NULL,
+        libera_geral_em TEXT,
+        status TEXT NOT NULL DEFAULT 'ativa'
+            CHECK (status IN ('ativa','pausada','cancelada')),
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS prioritarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER NOT NULL REFERENCES usuarios(id),
+        telefone TEXT NOT NULL,
+        nome TEXT NOT NULL DEFAULT '',
+        freelancer_id INTEGER REFERENCES usuarios(id),
+        criado_em TEXT NOT NULL,
+        UNIQUE (empresa_id, telefone)
+    )""",
+    """CREATE TABLE IF NOT EXISTS interesses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        diaria_id INTEGER NOT NULL REFERENCES diarias(id),
+        freelancer_id INTEGER NOT NULL REFERENCES usuarios(id),
+        status TEXT NOT NULL DEFAULT 'interessado'
+            CHECK (status IN ('interessado','confirmado','nao_confirmado',
+                              'desistiu','cancelado')),
+        criado_em TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL,
+        UNIQUE (diaria_id, freelancer_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS notificacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+        tipo TEXT NOT NULL,
+        titulo TEXT NOT NULL,
+        mensagem TEXT NOT NULL DEFAULT '',
+        diaria_id INTEGER,
+        chave TEXT UNIQUE,
+        lida INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS auditoria (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ator TEXT NOT NULL,
+        acao TEXT NOT NULL,
+        detalhe TEXT NOT NULL DEFAULT '',
+        criado_em TEXT NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_diarias_empresa ON diarias(empresa_id)",
+    "CREATE INDEX IF NOT EXISTS idx_interesses_diaria ON interesses(diaria_id)",
+    "CREATE INDEX IF NOT EXISTS idx_interesses_freelancer ON interesses(freelancer_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notificacoes_usuario ON notificacoes(usuario_id, lida)",
+    "CREATE INDEX IF NOT EXISTS idx_prioritarios_freelancer ON prioritarios(freelancer_id)",
+]
+
+CATEGORIAS_INICIAIS = [
+    "Garçom", "Churrasqueiro", "Logística / Estoque", "Serviços gerais",
+    "Cozinha", "Limpeza", "Entregador", "Vendedor", "Outros",
+]
+
+
+def inicializar(db):
+    db.executescript(SCHEMA)
+    # Migração idempotente: banco criado antes do CPF obrigatório ganha a
+    # coluna sem apagar dados. Contas antigas ficam com cpf NULL (login não
+    # quebra); o índice único ignora NULLs, então várias contas antigas
+    # coexistem, mas nenhum CPF novo pode repetir.
+    colunas = [l["name"] for l in db.query("PRAGMA table_info(usuarios)")]
+    if "cpf" not in colunas:
+        db.execute("ALTER TABLE usuarios ADD COLUMN cpf TEXT")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_cpf "
+               "ON usuarios(cpf)")
+    for nome in CATEGORIAS_INICIAIS:
+        db.execute("INSERT OR IGNORE INTO categorias (nome) VALUES (?)", (nome,))

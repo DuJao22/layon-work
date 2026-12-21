@@ -1,0 +1,590 @@
+"""Rotas HTTP do Layon Work (stdlib, sem dependências).
+
+Sessão por cookie HttpOnly; CSRF por token derivado da sessão em todo POST
+autenticado. Páginas protegidas por papel (empresa/freelancer/admin).
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+from datetime import date
+from html import escape as esc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlparse
+
+from . import domain as dom
+from . import templates as tpl
+from .db import abrir_banco, inicializar
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+def _csrf(token_sessao):
+    return hmac.new(b"layonwork-csrf", (token_sessao or "").encode(),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+class App:
+    def __init__(self, db=None, configurado=None):
+        if db is None:
+            db, configurado = abrir_banco()
+        self.db = db
+        self.configurado = bool(configurado)
+        inicializar(db)
+
+    # ---------------------------------------------------------- utilidades
+    def pagina(self, ctx, titulo, corpo, status=200):
+        nao_lidas = dom.nao_lidas(self.db, ctx["usuario"]["id"]) if ctx["usuario"] else 0
+        html = tpl.layout(titulo, corpo, ctx["usuario"], ctx["papel"], nao_lidas,
+                          aviso=ctx.get("aviso"), erro=ctx.get("erro"))
+        return status, "text/html; charset=utf-8", html.encode(), []
+
+    def redirecionar(self, destino, cookie=None):
+        headers = [("Location", quote(destino, safe="/?&=+%"))]
+        if cookie is not None:
+            headers.append(("Set-Cookie", cookie))
+        return 303, "text/html; charset=utf-8", b"", headers
+
+    def cookie_sessao(self, token):
+        seguro = "; Secure" if os.environ.get("RENDER") else ""
+        if token:
+            return (f"sessao={token}; Path=/; HttpOnly; SameSite=Lax; "
+                    f"Max-Age={dom.SESSAO_DIAS * 86400}{seguro}")
+        return f"sessao=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{seguro}"
+
+    def exigir(self, ctx, papel):
+        if ctx["papel"] != papel:
+            raise _Redirecionar("/login" if not ctx["papel"] else "/")
+        if papel != "admin" and not ctx["usuario"]:
+            raise _Redirecionar("/login")
+
+    def conferir_csrf(self, ctx, form):
+        if not hmac.compare_digest(form.get("csrf", ""), _csrf(ctx["token"])):
+            raise dom.Erro("sessão expirada — recarregue a página e tente de novo")
+
+    # -------------------------------------------------------------- rotas
+    def tratar(self, metodo, caminho, query, form, cookies):
+        token = cookies.get("sessao", "")
+        usuario, papel = dom.sessao_usuario(self.db, token)
+        ctx = {"usuario": usuario, "papel": papel, "token": token,
+               "aviso": query.get("aviso", [None])[0]}
+        try:
+            return self._despachar(metodo, caminho, query, form, ctx)
+        except _Redirecionar as r:
+            return self.redirecionar(r.destino)
+        except dom.Erro as e:
+            ctx["erro"] = str(e)
+            return self.pagina(ctx, "Ops", f"<h1>Ops</h1><p>{esc(str(e))}</p>"
+                                           '<p><a href="javascript:history.back()">Voltar</a></p>',
+                               status=400)
+
+    def _despachar(self, metodo, caminho, query, form, ctx):
+        db = self.db
+        # saúde / estáticos
+        if caminho == "/api/health":
+            try:
+                db.query("SELECT 1 AS ok")
+                corpo = {"ok": True, "servico": "layon-work", "banco": db.nome,
+                         "configurado": self.configurado}
+                status = 200
+            except Exception as e:
+                corpo = {"ok": False, "servico": "layon-work", "banco": db.nome,
+                         "configurado": self.configurado, "erro": str(e)}
+                status = 503
+            return status, "application/json", json.dumps(corpo).encode(), []
+        if caminho.startswith("/static/"):
+            nome = os.path.basename(caminho)
+            arquivo = os.path.join(STATIC_DIR, nome)
+            if os.path.isfile(arquivo):
+                tipo = "text/css" if nome.endswith(".css") else "application/javascript"
+                with open(arquivo, "rb") as f:
+                    return 200, tipo + "; charset=utf-8", f.read(), []
+            return 404, "text/plain", b"nao encontrado", []
+
+        # público
+        if caminho == "/" and metodo == "GET":
+            if ctx["papel"] == "empresa":
+                return self.redirecionar("/empresa")
+            if ctx["papel"] == "freelancer":
+                return self.redirecionar("/freelancer")
+            if ctx["papel"] == "admin":
+                return self.redirecionar("/admin")
+            return self.pagina(ctx, "Diárias com prioridade", tpl.landing())
+        if caminho == "/cadastro":
+            if metodo == "GET":
+                tipo = query.get("tipo", ["freelancer"])[0]
+                if tipo not in ("empresa", "freelancer"):
+                    tipo = "freelancer"
+                return self.pagina(ctx, "Criar conta", tpl.form_cadastro(tipo))
+            usuario = dom.cadastrar(db, form.get("tipo", ""), form.get("nome", ""),
+                                    form.get("telefone", ""), form.get("cpf", ""),
+                                    form.get("cidade", ""),
+                                    form.get("senha", ""), form.get("consentimento"))
+            token = dom.criar_sessao(db, usuario["id"], usuario["tipo"])
+            destino = "/empresa" if usuario["tipo"] == "empresa" else "/freelancer"
+            return self.redirecionar(destino, self.cookie_sessao(token))
+        if caminho == "/login":
+            if metodo == "GET":
+                return self.pagina(ctx, "Entrar", tpl.form_login())
+            usuario = dom.autenticar(db, form.get("telefone", ""), form.get("senha", ""))
+            token = dom.criar_sessao(db, usuario["id"], usuario["tipo"])
+            destino = "/empresa" if usuario["tipo"] == "empresa" else "/freelancer"
+            return self.redirecionar(destino, self.cookie_sessao(token))
+        if caminho == "/sair":
+            dom.encerrar_sessao(db, ctx["token"])
+            return self.redirecionar("/", self.cookie_sessao(None))
+
+        # admin
+        if caminho == "/admin/login":
+            if metodo == "GET":
+                corpo = f"""<h1>Admin geral</h1>
+                <form method="post" action="/admin/login" class="cartao form">
+                {tpl.campo("Usuário", "usuario", "", obrigatorio=True)}
+                {tpl.campo("Senha", "senha", "", tipo="password", obrigatorio=True)}
+                <button class="btn btn-grande" type="submit">Entrar</button></form>"""
+                return self.pagina(ctx, "Admin geral", corpo)
+            admin_usuario = os.environ.get("ADMIN_USUARIO", "")
+            admin_senha = os.environ.get("ADMIN_SENHA", "")
+            if not admin_usuario or not admin_senha:
+                raise dom.Erro("admin não configurado (ADMIN_USUARIO/ADMIN_SENHA no Render)")
+            if not (hmac.compare_digest(form.get("usuario", ""), admin_usuario)
+                    and hmac.compare_digest(form.get("senha", ""), admin_senha)):
+                raise dom.Erro("usuário ou senha incorretos")
+            token = dom.criar_sessao(db, None, "admin")
+            dom.auditar(db, "admin", "login_admin")
+            return self.redirecionar("/admin", self.cookie_sessao(token))
+        if caminho.startswith("/admin"):
+            self.exigir(ctx, "admin")
+            return self._admin(metodo, caminho, form, ctx)
+
+        # empresa
+        if caminho.startswith("/empresa"):
+            self.exigir(ctx, "empresa")
+            return self._empresa(metodo, caminho, query, form, ctx)
+
+        # freelancer
+        if caminho in ("/freelancer", "/diarias", "/minhas-diarias", "/perfil") \
+                or re.match(r"^/diarias/\d+/(eu-vou|desistir)$", caminho):
+            self.exigir(ctx, "freelancer")
+            return self._freelancer(metodo, caminho, query, form, ctx)
+
+        if caminho == "/notificacoes":
+            if not ctx["usuario"]:
+                return self.redirecionar("/login")
+            avisos = dom.notificacoes_do_usuario(db, ctx["usuario"]["id"])
+            dom.marcar_notificacoes_lidas(db, ctx["usuario"]["id"])
+            hoje = date.today().isoformat()
+            itens, grupo_atual = "", None
+            for a in avisos:
+                dia = a["criado_em"][:10]
+                grupo = "Hoje" if dia == hoje else tpl.data_br(dia)
+                if grupo != grupo_atual:
+                    itens += f'<p class="grupo-avisos">{esc(grupo)}</p>'
+                    grupo_atual = grupo
+                itens += (f'<article class="cartao"><h3>{esc(a["titulo"])}</h3>'
+                          f'<p>{esc(a["mensagem"])}</p>'
+                          f'<p class="meta">{tpl.dt_br(a["criado_em"])}</p></article>')
+            itens = itens or '<p class="vazio">Nenhum aviso ainda.</p>'
+            return self.pagina(ctx, "Avisos", f"<h1>Avisos</h1>{itens}")
+
+        return self.pagina(ctx, "Não encontrado", "<h1>Página não encontrada</h1>", status=404)
+
+    # ------------------------------------------------------------- empresa
+    def _empresa(self, metodo, caminho, query, form, ctx):
+        db, empresa = self.db, ctx["usuario"]
+        token_csrf = _csrf(ctx["token"])
+        if caminho == "/empresa" and metodo == "GET":
+            diarias = dom.diarias_da_empresa(db, empresa["id"])
+            hoje = date.today().isoformat()
+            de_hoje = [d for d in diarias if d["data"] == hoje and d["status"] == "ativa"]
+            proximas = [d for d in diarias if d["data"] > hoje and d["status"] == "ativa"]
+            aguardando = sum(d["contagens"]["interessados"] for d in diarias)
+            confirmados = sum(d["contagens"]["confirmados"] for d in diarias)
+            corpo = f"""
+            <h1>Olá, {esc(empresa['nome'])}</h1>
+            <div class="numeros">
+              <div><strong>{len(de_hoje)}</strong><span>diárias hoje</span></div>
+              <div><strong>{len(proximas)}</strong><span>próximas</span></div>
+              <div><strong>{aguardando}</strong><span>aguardando confirmação</span></div>
+              <div><strong>{confirmados}</strong><span>confirmados</span></div>
+            </div>
+            <p><a class="btn btn-grande" href="/empresa/diarias/nova">+ Publicar diária</a></p>
+            <h2>Hoje</h2>{''.join(tpl.card_diaria_empresa(d) for d in de_hoje) or '<p class="vazio">Nenhuma diária hoje.</p>'}
+            <h2>Próximas</h2>{''.join(tpl.card_diaria_empresa(d) for d in proximas[:5]) or '<p class="vazio">Nenhuma diária próxima.</p>'}"""
+            return self.pagina(ctx, "Início", corpo)
+        if caminho == "/empresa/diarias" and metodo == "GET":
+            diarias = dom.diarias_da_empresa(db, empresa["id"])
+            corpo = ('<h1>Minhas diárias</h1>'
+                     '<p><a class="btn" href="/empresa/diarias/nova">+ Publicar diária</a></p>'
+                     + (''.join(tpl.card_diaria_empresa(d) for d in diarias)
+                        or '<p class="vazio">Nenhuma diária ainda.</p>'))
+            return self.pagina(ctx, "Minhas diárias", corpo)
+        if caminho == "/empresa/diarias/nova":
+            if metodo == "GET":
+                return self.pagina(ctx, "Publicar diária",
+                                   tpl.form_diaria("/empresa/diarias/nova",
+                                                   dom.categorias_ativas(db), token_csrf))
+            self.conferir_csrf(ctx, form)
+            diaria = dom.publicar_diaria(db, empresa["id"], form)
+            return self.redirecionar(f"/empresa/diarias/{diaria['id']}?aviso=Diária+publicada")
+        m = re.match(r"^/empresa/diarias/(\d+)(?:/(editar|duplicar|cancelar|pausar|retomar))?$", caminho)
+        if m:
+            diaria_id, acao = int(m.group(1)), m.group(2)
+            if metodo == "GET" and not acao:
+                diaria = dom.diaria_da_empresa(db, empresa["id"], diaria_id)
+                c = dom.contagens(db, diaria_id)
+                diaria["contagens"] = c
+                diaria["fase"] = dom.fase(diaria, c["confirmados"])
+                interessados = dom.interessados_da_diaria(db, empresa["id"], diaria_id)
+                linhas = ""
+                for i in interessados:
+                    botoes = ""
+                    if i["status"] == "interessado":
+                        botoes = f"""
+                        <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/confirmar">
+                        {tpl.csrf(token_csrf)}<input type="hidden" name="interesse_id" value="{i['id']}">
+                        <button class="btn btn-mini" type="submit">Confirmar</button></form>
+                        <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/nao-confirmar">
+                        {tpl.csrf(token_csrf)}<input type="hidden" name="interesse_id" value="{i['id']}">
+                        <button class="btn btn-mini btn-claro" type="submit">Não confirmar</button></form>"""
+                    selo = ' <span class="badge destaque">prioritário</span>' if i["prioritario"] else ""
+                    linhas += f"""<article class="cartao pessoa">
+                      <h3>{esc(i['freelancer_nome'])}{selo}</h3>
+                      <p class="meta">{esc(i['freelancer_telefone'])} · {esc(i['freelancer_cidade'])} ·
+                      EU VOU em {tpl.dt_br(i['criado_em'])}</p>
+                      <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(i['status'], i['status'])}</span></p>
+                      {botoes}</article>"""
+                pausar = (f'<form method="post" class="inline" action="/empresa/diarias/{diaria_id}/'
+                          f'{"retomar" if diaria["status"] == "pausada" else "pausar"}">'
+                          f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">'
+                          f'{"Retomar" if diaria["status"] == "pausada" else "Pausar"}</button></form>')
+                corpo = f"""
+                <h1>{esc(diaria['funcao'])}</h1>
+                {tpl.card_diaria_empresa(diaria)}
+                <div class="acoes">
+                  <a class="btn btn-claro" href="/empresa/diarias/{diaria_id}/editar">Editar</a>
+                  <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/duplicar">
+                  {tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">Duplicar</button></form>
+                  {pausar}
+                  <form method="post" class="inline" action="/empresa/diarias/{diaria_id}/cancelar"
+                        onsubmit="return confirm('Cancelar esta diária? Interessados serão avisados.')">
+                  {tpl.csrf(token_csrf)}<button class="btn btn-perigo" type="submit">Cancelar diária</button></form>
+                </div>
+                <h2>Interessados ({len(interessados)})</h2>
+                {linhas or '<p class="vazio">Ninguém clicou EU VOU ainda.</p>'}"""
+                return self.pagina(ctx, diaria["funcao"], corpo)
+            if metodo == "GET" and acao == "editar":
+                diaria = dom.diaria_da_empresa(db, empresa["id"], diaria_id)
+                return self.pagina(ctx, "Editar diária",
+                                   tpl.form_diaria(f"/empresa/diarias/{diaria_id}/editar",
+                                                   dom.categorias_ativas(db), token_csrf,
+                                                   diaria, titulo="Editar diária"))
+            if metodo == "POST":
+                self.conferir_csrf(ctx, form)
+                if acao == "editar":
+                    dom.editar_diaria(db, empresa["id"], diaria_id, form)
+                    return self.redirecionar(f"/empresa/diarias/{diaria_id}?aviso=Diária+atualizada")
+                if acao == "duplicar":
+                    nova = dom.duplicar_diaria(db, empresa["id"], diaria_id,
+                                               form.get("nova_data") or None)
+                    return self.redirecionar(f"/empresa/diarias/{nova['id']}/editar"
+                                             "?aviso=Cópia+criada+—+ajuste+a+data+e+os+horários")
+                if acao == "cancelar":
+                    dom.cancelar_diaria(db, empresa["id"], diaria_id)
+                    return self.redirecionar("/empresa/diarias?aviso=Diária+cancelada")
+                if acao in ("pausar", "retomar"):
+                    dom.pausar_diaria(db, empresa["id"], diaria_id, acao == "pausar")
+                    return self.redirecionar(f"/empresa/diarias/{diaria_id}")
+        m = re.match(r"^/empresa/diarias/(\d+)/(confirmar|nao-confirmar)$", caminho)
+        if m and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            diaria_id = int(m.group(1))
+            interesse_id = int(form.get("interesse_id") or 0)
+            if m.group(2) == "confirmar":
+                dom.confirmar(db, empresa["id"], diaria_id, interesse_id)
+                aviso = "Freelancer+confirmado"
+            else:
+                dom.nao_confirmar(db, empresa["id"], diaria_id, interesse_id)
+                aviso = "Interesse+não+confirmado"
+            return self.redirecionar(f"/empresa/diarias/{diaria_id}?aviso={aviso}")
+        if caminho == "/empresa/prioritarios":
+            if metodo == "POST":
+                self.conferir_csrf(ctx, form)
+                dom.adicionar_prioritario(db, empresa["id"], form.get("telefone", ""),
+                                          form.get("nome", ""))
+                return self.redirecionar("/empresa/prioritarios?aviso=Prioritário+adicionado")
+            lista = dom.listar_prioritarios(db, empresa["id"])
+            linhas = ""
+            for p in lista:
+                estado = ("com conta" if p["freelancer_id"]
+                          else "pendente — vincula quando se cadastrar com esse telefone")
+                linhas += f"""<article class="cartao pessoa">
+                  <h3>{esc(p['nome'] or 'Sem nome ainda')}</h3>
+                  <p class="meta">{esc(p['telefone'])} · {estado}</p>
+                  <form method="post" action="/empresa/prioritarios/{p['id']}/remover" class="inline">
+                  {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">Remover</button></form>
+                </article>"""
+            corpo = f"""
+            <h1>Meus prioritários</h1>
+            <p>Quem está aqui vê suas diárias antes de todo mundo. A lista é privada:
+            só você enxerga.</p>
+            <form method="post" action="/empresa/prioritarios" class="cartao form">
+              {tpl.csrf(token_csrf)}
+              {tpl.campo("Telefone / WhatsApp do freelancer", "telefone", "", tipo="tel",
+                         obrigatorio=True, inputmode="tel",
+                         dica="Se ele ainda não tem conta, fica pendente e vincula no cadastro.")}
+              {tpl.campo("Nome (opcional)", "nome", "")}
+              <button class="btn" type="submit">Adicionar prioritário</button>
+            </form>
+            {linhas or '<p class="vazio">Nenhum prioritário ainda.</p>'}"""
+            return self.pagina(ctx, "Prioritários", corpo)
+        m = re.match(r"^/empresa/prioritarios/(\d+)/remover$", caminho)
+        if m and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            dom.remover_prioritario(db, empresa["id"], int(m.group(1)))
+            return self.redirecionar("/empresa/prioritarios?aviso=Prioritário+removido")
+        return self.pagina(ctx, "Não encontrado", "<h1>Página não encontrada</h1>", status=404)
+
+    # ----------------------------------------------------------- freelancer
+    def _freelancer(self, metodo, caminho, query, form, ctx):
+        db, freelancer = self.db, ctx["usuario"]
+        token_csrf = _csrf(ctx["token"])
+        if caminho == "/freelancer" and metodo == "GET":
+            disponiveis = dom.diarias_disponiveis(db, freelancer["id"])
+            minhas = dom.minhas_diarias(db, freelancer["id"])
+            corpo = f"""
+            <h1>Olá, {esc(freelancer['nome'].split()[0])}</h1>
+            <div class="numeros">
+              <div><strong>{len(disponiveis)}</strong><span>diárias abertas pra você</span></div>
+              <div><strong>{len(minhas['aguardando'])}</strong><span>aguardando confirmação</span></div>
+              <div><strong>{len(minhas['confirmadas'])}</strong><span>confirmadas</span></div>
+            </div>
+            <p><a class="btn btn-grande" href="/diarias">Encontrar diárias</a></p>
+            <h2>Abertas agora</h2>
+            {''.join(tpl.card_diaria_freelancer(d, token_csrf) for d in disponiveis[:5])
+             or '<p class="vazio">Nenhuma diária aberta pra você neste momento.</p>'}"""
+            return self.pagina(ctx, "Início", corpo)
+        if caminho == "/diarias" and metodo == "GET":
+            filtros = {}
+            if query.get("cidade", [""])[0]:
+                filtros["cidade"] = query["cidade"][0]
+            if query.get("categoria", [""])[0]:
+                filtros["categoria"] = query["categoria"][0]
+            if query.get("data", [""])[0]:
+                filtros["data"] = query["data"][0]
+            for chave in ("valor_min", "valor_max"):
+                bruto = query.get(chave, [""])[0].replace(",", ".")
+                if bruto:
+                    try:
+                        filtros[chave] = int(round(float(bruto) * 100))
+                    except ValueError:
+                        pass
+            disponiveis = dom.diarias_disponiveis(db, freelancer["id"], filtros)
+            categorias = [""] + dom.categorias_ativas(db)
+            corpo = f"""
+            <h1>Encontrar diárias</h1>
+            <form method="get" action="/diarias" class="cartao form filtros">
+              {tpl.campo("Cidade", "cidade", filtros.get("cidade", ""))}
+              {tpl.selecao("Categoria", "categoria", categorias, filtros.get("categoria", ""))}
+              {tpl.campo("Data", "data", filtros.get("data", ""), tipo="date")}
+              <div class="grade2">
+                {tpl.campo("Valor mín. (R$)", "valor_min", query.get("valor_min", [""])[0], inputmode="decimal")}
+                {tpl.campo("Valor máx. (R$)", "valor_max", query.get("valor_max", [""])[0], inputmode="decimal")}
+              </div>
+              <button class="btn btn-claro" type="submit">Filtrar</button>
+            </form>
+            {''.join(tpl.card_diaria_freelancer(d, token_csrf) for d in disponiveis)
+             or '<p class="vazio">Nenhuma diária aberta com esses filtros agora.</p>'}"""
+            return self.pagina(ctx, "Encontrar diárias", corpo)
+        m = re.match(r"^/diarias/(\d+)/(eu-vou|desistir)$", caminho)
+        if m and metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            diaria_id = int(m.group(1))
+            if m.group(2) == "eu-vou":
+                dom.eu_vou(db, freelancer["id"], diaria_id)
+                return self.redirecionar("/minhas-diarias?aviso=EU+VOU+registrado+—+aguardando+a+empresa+confirmar")
+            dom.desistir(db, freelancer["id"], diaria_id)
+            return self.redirecionar("/minhas-diarias?aviso=Desistência+registrada")
+        if caminho == "/minhas-diarias" and metodo == "GET":
+            grupos = dom.minhas_diarias(db, freelancer["id"])
+
+            def secao(titulo, itens, com_desistir=False):
+                if not itens:
+                    return f"<h2>{titulo}</h2><p class='vazio'>Nada aqui.</p>"
+                cards = ""
+                for d in itens:
+                    desistir = ""
+                    if com_desistir:
+                        desistir = (f'<form method="post" class="inline" action="/diarias/{d["id"]}/desistir">'
+                                    f'{tpl.csrf(token_csrf)}<button class="btn btn-claro" type="submit">Desistir</button></form>')
+                    cards += f"""<article class="cartao diaria">
+                      <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
+                      <span class="valor">{tpl.dinheiro(d['valor_centavos'])}</span></div>
+                      <p class="meta"><strong>{esc(d['empresa_nome'])}</strong> ·
+                      {tpl.data_br(d['data'])} · {tpl.hora(d['inicio'])}–{tpl.hora(d['termino'])} ·
+                      {esc(d['cidade'])}</p>
+                      <p><span class="badge neutro">{tpl.STATUS_INTERESSE.get(d['meu_status'], d['meu_status'])}</span>
+                      {desistir}</p></article>"""
+                return f"<h2>{titulo}</h2>{cards}"
+
+            corpo = ("<h1>Minhas diárias</h1>"
+                     + secao("Confirmadas", grupos["confirmadas"], True)
+                     + secao("Aguardando confirmação", grupos["aguardando"], True)
+                     + secao("Histórico", grupos["encerradas"]))
+            return self.pagina(ctx, "Minhas diárias", corpo)
+        if caminho == "/perfil":
+            if metodo == "POST":
+                self.conferir_csrf(ctx, form)
+                nome = (form.get("nome") or "").strip()
+                cidade = (form.get("cidade") or "").strip()
+                if len(nome) < 2:
+                    raise dom.Erro("informe o nome")
+                db.execute("UPDATE usuarios SET nome = ?, cidade = ? WHERE id = ?",
+                           (nome, cidade, freelancer["id"]))
+                return self.redirecionar("/perfil?aviso=Perfil+atualizado")
+            corpo = f"""
+            <h1>Meu perfil</h1>
+            <form method="post" action="/perfil" class="cartao form">
+              {tpl.csrf(token_csrf)}
+              {tpl.campo("Nome completo", "nome", freelancer["nome"], obrigatorio=True)}
+              {tpl.campo("Cidade", "cidade", freelancer["cidade"])}
+              <p class="meta">Telefone (login): {esc(freelancer['telefone'])} ·
+              CPF: {esc(dom.mascarar_cpf(freelancer.get('cpf')))}</p>
+              <button class="btn" type="submit">Salvar</button>
+            </form>"""
+            return self.pagina(ctx, "Perfil", corpo)
+        return self.pagina(ctx, "Não encontrado", "<h1>Página não encontrada</h1>", status=404)
+
+    # ---------------------------------------------------------------- admin
+    def _admin(self, metodo, caminho, form, ctx):
+        db = self.db
+        token_csrf = _csrf(ctx["token"])
+        if metodo == "POST":
+            self.conferir_csrf(ctx, form)
+            m = re.match(r"^/admin/usuarios/(\d+)/(bloquear|desbloquear)$", caminho)
+            if m:
+                db.execute("UPDATE usuarios SET bloqueado = ? WHERE id = ?",
+                           (1 if m.group(2) == "bloquear" else 0, int(m.group(1))))
+                dom.auditar(db, "admin", m.group(2) + "_usuario", m.group(1))
+                return self.redirecionar("/admin?aviso=Feito")
+            if caminho == "/admin/categorias":
+                nome = (form.get("nome") or "").strip()
+                if len(nome) < 2:
+                    raise dom.Erro("informe a categoria")
+                db.execute("INSERT OR IGNORE INTO categorias (nome) VALUES (?)", (nome,))
+                db.execute("UPDATE categorias SET ativa = 1 WHERE nome = ?", (nome,))
+                dom.auditar(db, "admin", "categoria_adicionar", nome)
+                return self.redirecionar("/admin?aviso=Categoria+salva")
+            m = re.match(r"^/admin/categorias/(\d+)/desativar$", caminho)
+            if m:
+                db.execute("UPDATE categorias SET ativa = 0 WHERE id = ?", (int(m.group(1)),))
+                dom.auditar(db, "admin", "categoria_desativar", m.group(1))
+                return self.redirecionar("/admin?aviso=Categoria+desativada")
+        usuarios = db.query("SELECT * FROM usuarios ORDER BY tipo, nome")
+        diarias = db.query(
+            "SELECT d.*, u.nome AS empresa_nome FROM diarias d "
+            "JOIN usuarios u ON u.id = d.empresa_id ORDER BY d.id DESC LIMIT 50")
+        categorias = db.query("SELECT * FROM categorias ORDER BY nome")
+        linhas_usuarios = ""
+        for u in usuarios:
+            acao = "desbloquear" if u["bloqueado"] else "bloquear"
+            linhas_usuarios += f"""<article class="cartao pessoa">
+              <h3>{esc(u['nome'])} <span class="badge neutro">{esc(u['tipo'])}</span>
+              {'<span class="badge alerta">bloqueado</span>' if u['bloqueado'] else ''}</h3>
+              <p class="meta">{esc(u['telefone'])} · CPF {esc(dom.mascarar_cpf(u.get('cpf')))} ·
+              {esc(u['cidade'])} · desde {tpl.data_br(u['criado_em'])}</p>
+              <form method="post" class="inline" action="/admin/usuarios/{u['id']}/{acao}">
+              {tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">{acao.capitalize()}</button></form>
+            </article>"""
+        linhas_diarias = "".join(
+            f"""<article class="cartao"><h3>{esc(d['funcao'])}</h3>
+            <p class="meta">{esc(d['empresa_nome'])} · {tpl.data_br(d['data'])} ·
+            {tpl.dinheiro(d['valor_centavos'])} · {d['vagas']} vaga(s) · {esc(d['status'])}</p></article>"""
+            for d in diarias) or '<p class="vazio">Nenhuma diária.</p>'
+        linhas_categorias = ""
+        for c in categorias:
+            desativar = ""
+            if c["ativa"]:
+                desativar = (f'<form method="post" class="inline" action="/admin/categorias/{c["id"]}/desativar">'
+                             f'{tpl.csrf(token_csrf)}<button class="btn btn-mini btn-claro" type="submit">Desativar</button></form>')
+            linhas_categorias += (f'<p>{esc(c["nome"])} '
+                                  f'{"<span class=badge alerta>inativa</span>" if not c["ativa"] else ""} '
+                                  f'{desativar}</p>')
+        corpo = f"""
+        <h1>Administração</h1>
+        <p class="meta">Banco: {esc(db.nome)} · configurado: {'sim' if self.configurado else 'não'}</p>
+        <h2>Empresas e freelancers ({len(usuarios)})</h2>
+        {linhas_usuarios or '<p class="vazio">Nenhum usuário ainda.</p>'}
+        <h2>Diárias recentes</h2>{linhas_diarias}
+        <h2>Categorias</h2>
+        <form method="post" action="/admin/categorias" class="cartao form">
+          {tpl.csrf(token_csrf)}
+          {tpl.campo("Nova categoria", "nome", "", obrigatorio=True)}
+          <button class="btn" type="submit">Adicionar</button>
+        </form>
+        {linhas_categorias}"""
+        return self.pagina(ctx, "Administração", corpo)
+
+
+class _Redirecionar(Exception):
+    def __init__(self, destino):
+        self.destino = destino
+
+
+def criar_handler(app):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def _cookies(self):
+            cookies = {}
+            for parte in (self.headers.get("Cookie") or "").split(";"):
+                if "=" in parte:
+                    k, v = parte.strip().split("=", 1)
+                    cookies[k] = v
+            return cookies
+
+        def _atender(self, metodo):
+            parsed = urlparse(self.path)
+            query = parse_qs(parsed.query)
+            form = {}
+            if metodo == "POST":
+                tamanho = int(self.headers.get("Content-Length") or 0)
+                bruto = self.rfile.read(tamanho).decode("utf-8", "replace")
+                form = {k: v[0] for k, v in parse_qs(bruto).items()}
+            try:
+                status, tipo, corpo, headers = app.tratar(
+                    metodo, parsed.path, query, form, self._cookies())
+            except Exception as e:  # nunca derruba o servidor
+                status, tipo = 500, "text/html; charset=utf-8"
+                corpo = f"<h1>Erro interno</h1><p>{esc(str(e))}</p>".encode()
+                headers = []
+            self.send_response(status)
+            self.send_header("Content-Type", tipo)
+            self.send_header("Content-Length", str(len(corpo)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            if corpo:
+                self.wfile.write(corpo)
+
+        def do_GET(self):
+            self._atender("GET")
+
+        def do_POST(self):
+            self._atender("POST")
+
+    return Handler
+
+
+def servir(host="0.0.0.0", porta=None):
+    porta = porta or int(os.environ.get("PORT", "8000"))
+    app = App()
+    servidor = ThreadingHTTPServer((host, porta), criar_handler(app))
+    print(f"Layon Work no ar em http://{host}:{porta} "
+          f"(banco={app.db.nome}, configurado={app.configurado})", flush=True)
+    servidor.serve_forever()

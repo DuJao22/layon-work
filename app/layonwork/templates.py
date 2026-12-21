@@ -1,0 +1,250 @@
+"""Templates HTML do Layon Work (interface base).
+
+Organizados em funções pequenas para serem substituídos/refinados a partir
+do protótipo gerado no Google AI Studio, sem tocar nas rotas nem no domínio.
+Identidade: índigo profundo + âmbar, fundo claro quente, mobile-first.
+"""
+from html import escape as esc
+
+FASES = {
+    "oculta": ("Ainda não abriu", "neutro"),
+    "prioritarios": ("Só prioritários", "destaque"),
+    "geral": ("Aberta para todos", "ok"),
+    "lotada": ("Vagas confirmadas", "alerta"),
+    "pausada": ("Pausada", "neutro"),
+    "cancelada": ("Cancelada", "alerta"),
+    "encerrada": ("Encerrada", "neutro"),
+}
+STATUS_INTERESSE = {
+    "interessado": "Aguardando confirmação",
+    "confirmado": "Confirmado",
+    "nao_confirmado": "Não confirmado",
+    "desistiu": "Você desistiu",
+    "cancelado": "Cancelado",
+}
+
+
+def dinheiro(centavos):
+    return f"R$ {centavos / 100:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def data_br(iso):
+    return f"{iso[8:10]}/{iso[5:7]}/{iso[:4]}" if iso and len(iso) >= 10 else iso or ""
+
+
+def hora(iso):
+    return iso[11:16] if iso and len(iso) >= 16 else ""
+
+
+def dt_br(iso):
+    return f"{data_br(iso)} às {hora(iso)}" if iso else "—"
+
+
+def layout(titulo, corpo, usuario=None, papel=None, nao_lidas=0, aviso=None, erro=None):
+    nav = ""
+    if papel == "empresa":
+        nav = _nav([("/empresa", "Início"), ("/empresa/diarias", "Minhas diárias"),
+                    ("/empresa/prioritarios", "Prioritários"),
+                    ("/notificacoes", f"Avisos{f' ({nao_lidas})' if nao_lidas else ''}")])
+    elif papel == "freelancer":
+        nav = _nav([("/freelancer", "Início"), ("/diarias", "Encontrar diárias"),
+                    ("/minhas-diarias", "Minhas diárias"),
+                    ("/notificacoes", f"Avisos{f' ({nao_lidas})' if nao_lidas else ''}"),
+                    ("/perfil", "Perfil")])
+    elif papel == "admin":
+        nav = _nav([("/admin", "Administração")])
+    conta = ""
+    if usuario or papel == "admin":
+        nome = esc(usuario["nome"]) if usuario else "Admin geral"
+        conta = f'<span class="conta">{nome}</span><a class="sair" href="/sair">Sair</a>'
+    else:
+        conta = '<a href="/login">Entrar</a><a class="btn btn-mini" href="/cadastro">Criar conta</a>'
+    flash = ""
+    if aviso:
+        flash += f'<div class="flash ok">{esc(aviso)}</div>'
+    if erro:
+        flash += f'<div class="flash erro">{esc(erro)}</div>'
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(titulo)} · Layon Work</title>
+<link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header class="topo"><a class="logo" href="/">Layon<span>Work</span></a>
+<div class="topo-conta">{conta}</div></header>
+<main class="pagina">{flash}{corpo}</main>
+{nav}
+<footer class="rodape">Layon Work — diárias com prioridade para quem a empresa confia.</footer>
+<script src="/static/app.js"></script>
+</body></html>"""
+
+
+def _nav(itens):
+    links = "".join(f'<a href="{href}">{esc(rotulo)}</a>' for href, rotulo in itens)
+    return f'<nav class="nav-inferior">{links}</nav>'
+
+
+def campo(rotulo, nome, valor="", tipo="text", obrigatorio=False, dica="", **attrs):
+    extra = " ".join(f'{k}="{esc(str(v))}"' for k, v in attrs.items())
+    req = " required" if obrigatorio else ""
+    dica_html = f'<small>{esc(dica)}</small>' if dica else ""
+    return (f'<label class="campo"><span>{esc(rotulo)}</span>'
+            f'<input type="{tipo}" name="{nome}" value="{esc(str(valor))}"{req} {extra}>'
+            f'{dica_html}</label>')
+
+
+def selecao(rotulo, nome, opcoes, selecionado=""):
+    opts = "".join(
+        f'<option value="{esc(o)}"{" selected" if o == selecionado else ""}>{esc(o)}</option>'
+        for o in opcoes)
+    return f'<label class="campo"><span>{esc(rotulo)}</span><select name="{nome}">{opts}</select></label>'
+
+
+def csrf(token):
+    return f'<input type="hidden" name="csrf" value="{esc(token)}">'
+
+
+def landing():
+    return """
+<section class="hero">
+  <p class="selo">Diárias de trabalho, sem complicação</p>
+  <h1>A empresa chama primeiro quem ela já confia.<br>Depois, abre pra todo mundo.</h1>
+  <p class="sub">No Layon Work a empresa publica a diária, os freelancers prioritários
+  veem primeiro e clicam <strong>EU VOU</strong>. Sobrou vaga? Abre automaticamente
+  para todos no horário definido.</p>
+  <div class="acoes">
+    <a class="btn btn-grande" href="/cadastro?tipo=empresa">Sou empresa — publicar diária</a>
+    <a class="btn btn-grande btn-claro" href="/cadastro?tipo=freelancer">Sou freelancer — quero diárias</a>
+  </div>
+</section>
+<section class="passos">
+  <article><strong>1</strong><h3>Empresa publica</h3>
+  <p>Função, data, valor, vagas e os horários de liberação. Menos de um minuto.</p></article>
+  <article><strong>2</strong><h3>Prioritários primeiro</h3>
+  <p>Quem a empresa marcou como prioritário vê e clica EU VOU antes de todo mundo.</p></article>
+  <article><strong>3</strong><h3>Abre para todos</h3>
+  <p>Se sobrar vaga, a diária abre automaticamente no horário geral. A empresa confirma quem trabalha.</p></article>
+</section>"""
+
+
+def form_cadastro(tipo, valores=None):
+    v = valores or {}
+    aba_emp = ' class="ativo"' if tipo == "empresa" else ""
+    aba_free = ' class="ativo"' if tipo == "freelancer" else ""
+    rotulo_nome = "Nome da empresa" if tipo == "empresa" else "Nome completo"
+    rotulo_cpf = "CPF do responsável" if tipo == "empresa" else "CPF"
+    return f"""
+<h1>Criar conta</h1>
+<div class="abas">
+  <a href="/cadastro?tipo=empresa"{aba_emp}>Empresa</a>
+  <a href="/cadastro?tipo=freelancer"{aba_free}>Freelancer</a>
+</div>
+<form method="post" action="/cadastro" class="cartao form">
+  <input type="hidden" name="tipo" value="{esc(tipo)}">
+  {campo(rotulo_nome, "nome", v.get("nome", ""), obrigatorio=True)}
+  {campo("Telefone / WhatsApp", "telefone", v.get("telefone", ""), tipo="tel",
+         obrigatorio=True, dica="É o seu login. Use DDD + número.", inputmode="tel")}
+  {campo(rotulo_cpf, "cpf", v.get("cpf", ""), obrigatorio=True,
+         dica="Usado só para identificação e para evitar contas duplicadas. "
+              "Nunca é exibido completo para outras pessoas.",
+         inputmode="numeric", placeholder="000.000.000-00", maxlength="14",
+         **{"data-mascara": "cpf", "autocomplete": "off"})}
+  {campo("Cidade", "cidade", v.get("cidade", ""), obrigatorio=True)}
+  {campo("Senha", "senha", "", tipo="password", obrigatorio=True,
+         dica="Pelo menos 6 caracteres.")}
+  <label class="check"><input type="checkbox" name="consentimento" value="1" required>
+  <span>Autorizo o uso dos meus dados para operar a plataforma, incluindo o CPF
+  para identificação e prevenção de contas duplicadas e fraude. Meu telefone só é
+  mostrado à empresa quando eu clicar EU VOU numa diária dela, e meu CPF nunca é
+  exibido completo (LGPD).</span></label>
+  <button class="btn btn-grande" type="submit">Criar conta e entrar</button>
+  <p class="centro">Já tem conta? <a href="/login">Entrar</a></p>
+</form>"""
+
+
+def form_login():
+    return f"""
+<h1>Entrar</h1>
+<form method="post" action="/login" class="cartao form">
+  {campo("Telefone / WhatsApp", "telefone", "", tipo="tel", obrigatorio=True, inputmode="tel")}
+  {campo("Senha", "senha", "", tipo="password", obrigatorio=True)}
+  <button class="btn btn-grande" type="submit">Entrar</button>
+  <p class="centro">Ainda não tem conta? <a href="/cadastro">Criar conta</a></p>
+</form>"""
+
+
+def badge_fase(fase):
+    rotulo, classe = FASES.get(fase, (fase, "neutro"))
+    return f'<span class="badge {classe}">{esc(rotulo)}</span>'
+
+
+def card_diaria_empresa(d):
+    c = d["contagens"]
+    return f"""
+<article class="cartao diaria">
+  <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>{badge_fase(d['fase'])}</div>
+  <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['termino'])} ·
+  {dinheiro(d['valor_centavos'])} · {esc(d['cidade'])}</p>
+  <p class="meta">Vagas {c['confirmados']}/{d['vagas']} confirmadas ·
+  {c['interessados']} aguardando · prioritários {dt_br(d['libera_prioritarios_em'])} ·
+  geral {dt_br(d['libera_geral_em']) if d['libera_geral_em'] else 'não abre'}</p>
+  <a class="btn btn-claro" href="/empresa/diarias/{d['id']}">Gerenciar</a>
+</article>"""
+
+
+def form_diaria(acao, categorias, token, d=None, titulo="Publicar diária"):
+    d = d or {}
+    valor = f"{d['valor_centavos'] / 100:.2f}".replace(".", ",") if d.get("valor_centavos") is not None else ""
+    return f"""
+<h1>{esc(titulo)}</h1>
+<form method="post" action="{acao}" class="cartao form">
+  {csrf(token)}
+  {campo("Função / serviço", "funcao", d.get("funcao", ""), obrigatorio=True,
+         placeholder="Ex.: Garçom para evento")}
+  {selecao("Categoria", "categoria", categorias, d.get("categoria", ""))}
+  <div class="grade2">
+    {campo("Data", "data", d.get("data", ""), tipo="date", obrigatorio=True)}
+    {campo("Valor da diária (R$)", "valor", valor, obrigatorio=True, inputmode="decimal",
+           placeholder="150,00")}
+    {campo("Início", "inicio", hora(d.get("inicio", "")), tipo="time", obrigatorio=True)}
+    {campo("Término", "termino", hora(d.get("termino", "")), tipo="time", obrigatorio=True)}
+    {campo("Quantidade de vagas", "vagas", d.get("vagas", 1), tipo="number",
+           obrigatorio=True, min="1")}
+    {campo("Cidade", "cidade", d.get("cidade", ""), obrigatorio=True)}
+  </div>
+  {campo("Local", "local", d.get("local", ""), placeholder="Bairro / endereço de referência")}
+  <label class="campo"><span>Descrição</span>
+  <textarea name="descricao" rows="3">{esc(d.get("descricao", ""))}</textarea></label>
+  <fieldset><legend>Liberação das vagas</legend>
+    {campo("Abre para prioritários em", "libera_prioritarios_em",
+           (d.get("libera_prioritarios_em") or "")[:16], tipo="datetime-local", obrigatorio=True)}
+    {campo("Abre para todos em (opcional)", "libera_geral_em",
+           (d.get("libera_geral_em") or "")[:16], tipo="datetime-local",
+           dica="Deixe vazio para a diária ficar só entre os seus prioritários.")}
+  </fieldset>
+  <button class="btn btn-grande" type="submit">Salvar diária</button>
+</form>"""
+
+
+def card_diaria_freelancer(d, token):
+    if d["meu_status"] in ("interessado", "confirmado"):
+        acao = (f'<span class="badge ok">{STATUS_INTERESSE[d["meu_status"]]}</span>'
+                f'<form method="post" action="/diarias/{d["id"]}/desistir" class="inline">'
+                f'{csrf(token)}<button class="btn btn-claro" type="submit">Desistir</button></form>')
+    elif d["meu_status"] == "nao_confirmado":
+        acao = '<span class="badge alerta">Não confirmado</span>'
+    else:
+        acao = (f'<form method="post" action="/diarias/{d["id"]}/eu-vou">'
+                f'{csrf(token)}<button class="btn btn-euvou" type="submit">EU VOU</button></form>')
+    selo = '<span class="badge destaque">Você é prioritário aqui</span>' if d.get("prioritario") else ""
+    return f"""
+<article class="cartao diaria">
+  <div class="diaria-topo"><h3>{esc(d['funcao'])}</h3>
+  <span class="valor">{dinheiro(d['valor_centavos'])}</span></div>
+  <p class="meta"><strong>{esc(d['empresa_nome'])}</strong> · {esc(d['categoria'])}</p>
+  <p class="meta">{data_br(d['data'])} · {hora(d['inicio'])}–{hora(d['termino'])} ·
+  {esc(d['cidade'])}{(' · ' + esc(d['local'])) if d['local'] else ''}</p>
+  <p class="meta">{d['vagas_restantes']} vaga(s) restante(s) de {d['vagas']}</p>
+  {f'<details><summary>Detalhes da diária</summary><p>{esc(d["descricao"])}</p></details>' if d['descricao'] else ''}
+  <div class="diaria-acoes">{selo}{acao}</div>
+</article>"""
