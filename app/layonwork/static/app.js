@@ -279,6 +279,7 @@
       return n.toFixed(1).replace(".", ",") + "%";
     }
     if (formato === "nota") return n.toFixed(2).replace(".", ",") + " ★";
+    if (formato === "dias") return n.toFixed(1).replace(".", ",") + " dias";
     return Math.round(n).toLocaleString("pt-BR");
   }
 

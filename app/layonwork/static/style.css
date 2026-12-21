@@ -431,3 +431,10 @@ legend{font-weight:700;color:var(--indigo);padding:0 .4rem}
 .presenca-marcada{outline:3px solid var(--ambar);outline-offset:1px}
 button.btn:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none}
 .numeros-presenca div{background:linear-gradient(150deg,#92400e,var(--ambar-2))}
+.pagamento-prazo{font-weight:600;color:var(--texto)}
+.pagamento-prazo .badge{font-size:.85rem}
+/* histórico para todos */
+.historico-dia h2{margin:1.4rem 0 .6rem}
+.historico-item h3{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.filtro-historico{display:grid;grid-template-columns:1fr 1fr auto;gap:.6rem;align-items:end}
+@media(max-width:560px){.filtro-historico{grid-template-columns:1fr}}
