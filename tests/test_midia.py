@@ -293,5 +293,105 @@ class TestMidiaHTTP(unittest.TestCase):
         self.assertIn("SVG não é aceito".encode(), html)
 
 
+class TestUploadFotoCelular(unittest.TestCase):
+    """Regressão do bug real: foto de celular (vários MB) não subia.
+
+    O formulário mandava o arquivo original JUNTO da versão reduzida em
+    base64; acima de 3 MB o servidor cortava com 413 antes de salvar.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = App(db=LocalDB(":memory:"), configurado=False)
+        cls.servidor = ThreadingHTTPServer(("127.0.0.1", 0), criar_handler(cls.app))
+        cls.porta = cls.servidor.server_address[1]
+        threading.Thread(target=cls.servidor.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.servidor.shutdown()
+
+    _seq = 0
+
+    _cpfs = ["529.982.247-25", "11144477735", "390.533.447-05",
+             "145.382.067-17"]
+
+    def _empresa(self):
+        type(self)._seq += 1
+        self.telefone = f"3199999007{type(self)._seq}"
+        c = Cliente(self.porta)
+        status, _, _, html = c.pedir("POST", "/cadastro", {
+            "tipo": "empresa", "nome": "Loja Celular", "telefone": self.telefone,
+            "cpf": self._cpfs[type(self)._seq - 1], "cidade": "Contagem",
+            "senha": "senha123", "consentimento": "1"})
+        assert status == 303, html[:200]
+        return c
+
+    def _multipart_logo(self, cliente, csrf, original_mb, com_base64=True):
+        foto = b"\xff\xd8\xff\xe1" + b"\x00" * (original_mb * 1024 * 1024) + b"\xff\xd9"
+        fronteira = "----layonworkcelular"
+        corpo = (
+            f"--{fronteira}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n"
+            f"{csrf}\r\n--{fronteira}\r\n"
+            "Content-Disposition: form-data; name=\"imagem\"; "
+            "filename=\"IMG_20261221.jpg\"\r\n"
+            "Content-Type: image/jpeg\r\n\r\n").encode() + foto
+        if com_base64:
+            corpo += (
+                f"\r\n--{fronteira}\r\nContent-Disposition: form-data; "
+                "name=\"imagem_base64\"\r\n\r\n").encode() + \
+                base64.b64encode(PNG) + b""
+        corpo += f"\r\n--{fronteira}--\r\n".encode()
+        return cliente.pedir("POST", "/empresa/logo", bruto=corpo,
+                             tipo=f"multipart/form-data; boundary={fronteira}")
+
+    def test_foto_grande_com_reduzida_salva(self):
+        empresa = self._empresa()
+        csrf = empresa.csrf("/empresa/configuracoes")
+        for mb in (4, 8):
+            status, destino, _, _ = self._multipart_logo(empresa, csrf, mb)
+            self.assertEqual(status, 303, f"foto de {mb} MB deveria salvar")
+            self.assertIn("Logo+atualizada", destino)
+        emp_id = self.app.db.query(
+            "SELECT id FROM usuarios WHERE telefone=?", (self.telefone,))[0]["id"]
+        status, _, tipo, corpo = empresa.pedir("GET", f"/midia/logo/{emp_id}")
+        self.assertEqual((status, tipo, corpo), (200, "image/png", PNG))
+        # sucesso visível na tela de configurações e no painel
+        _, _, _, html = empresa.pedir(
+            "GET", "/empresa/configuracoes?aviso=Logo+atualizada")
+        self.assertIn("Logo atualizada".encode(), html)
+        self.assertIn(f"/midia/logo/{emp_id}".encode(), html)
+        _, _, _, html = empresa.pedir("GET", "/empresa")
+        self.assertIn(f"/midia/logo/{emp_id}".encode(), html)
+
+    def test_sem_js_foto_grande_erro_claro(self):
+        empresa = self._empresa()
+        csrf = empresa.csrf("/empresa/configuracoes")
+        status, _, _, html = self._multipart_logo(empresa, csrf, 4,
+                                                  com_base64=False)
+        self.assertEqual(status, 400)
+        self.assertIn("512 KB".encode(), html)
+        self.assertIn("reduz sozinho".encode(), html)
+
+    def test_acima_de_12mb_413_com_mensagem_e_conexao_intacta(self):
+        empresa = self._empresa()
+        csrf = empresa.csrf("/empresa/configuracoes")
+        status, _, _, html = self._multipart_logo(empresa, csrf, 14)
+        self.assertEqual(status, 413)
+        self.assertIn("passou de 12 MB".encode(), html)
+        # servidor continua respondendo normalmente depois do corte
+        self.assertEqual(empresa.pedir("GET", "/empresa/configuracoes")[0], 200)
+
+    def test_js_nao_envia_original_e_aceita_heic(self):
+        empresa = self._empresa()
+        _, _, _, html = empresa.pedir("GET", "/empresa/configuracoes")
+        self.assertIn(b"image/heic", html)
+        _, _, _, js = empresa.pedir("GET", "/static/app.js")
+        # com a versão reduzida pronta, o arquivo original sai do envio
+        self.assertIn(b"input.disabled = true", js)
+        self.assertIn(b"image/heic", js)
+        self.assertIn("Preparando a imagem".encode(), js)
+
+
 if __name__ == "__main__":
     unittest.main()
