@@ -34,6 +34,7 @@ tests/
   test_midia.py           logo da empresa e foto do freelancer
   test_evolucao.py        performance, PWA, avaliações, push e sino
   test_vapid_auto.py      VAPID gerado/persistido sozinho, sem configurar
+  test_admin_dashboard.py dashboard do admin: KPIs, presença, funil, série
 tools/
   gerar_vapid.py          opcional: gera par VAPID próprio p/ variáveis
 render.yaml               serviço web no Render + variáveis de ambiente
@@ -122,6 +123,33 @@ Decisões que importam:
   ativar com estados (ativado/negado/não suportado; iPhone exige o app
   instalado). Endpoint/chaves nunca vão para log ou auditoria; assinatura
   morta (404/410) é apagada do banco.
+- **Dashboard do admin geral** (`/admin/login` com
+  `ADMIN_USUARIO`/`ADMIN_SENHA` do ambiente → `/admin`): painel dinâmico
+  mobile-first nos padrões 21st.dev (Admin Dashboard Cards #45805, Stats
+  cards #51328, Advanced Stats #19070, Active Users Area Chart #29218 —
+  referência visual, código próprio, gráfico SVG sem biblioteca). KPI
+  cards com count-up e números **reais do banco**: empresas, freelancers,
+  **online agora** (sessão válida com atividade nos últimos 15 min —
+  critério exibido na tela; atividade carimbada no máximo 1x/min por
+  sessão e nunca em HEAD), diárias publicadas/abertas/hoje, vagas
+  ofertadas, EU VOU, aguardando, **mão de obra conseguida** (confirmados),
+  diárias concluídas, taxa de preenchimento/confirmação, valor das
+  confirmadas/concluídas (diária × confirmados, informativo) e avaliação
+  média. Seletor 14/30 dias com variação vs. período anterior (sem base,
+  mostra "novo" — nunca percentual inventado), gráfico de área por dia
+  (cadastros/diárias/EU VOU/confirmações), funil publicadas → com
+  interessados → preenchidas → concluídas, recortes por categoria/cidade,
+  rankings de empresas/freelancers, linha do tempo das últimas
+  atividades e saúde do sistema (banco, configurado, uptime do processo,
+  registros, notificações, assinaturas push, auditoria). Atualização
+  automática por polling leve de 30s em `/admin/api/dashboard` (JSON só
+  para admin logado; sem login, 401), sem recarregar a página. A
+  agregação inteira roda em **5 consultas** ao banco (KPIs/funil/saúde,
+  série, recortes, rankings, timeline). Gestão antiga preservada em abas
+  abaixo da dashboard: bloquear/desbloquear usuários (telefone e CPF
+  sempre mascarados), diárias recentes, moderação de avaliações e
+  categorias. Coluna `sessoes.ultima_atividade_em` entra por migração
+  idempotente.
 - **Carregamento rápido**: estáticos minificados e pré-comprimidos em
   memória na subida, URL versionada por hash com cache imutável de 1 ano +
   ETag/304, gzip de HTML/CSS/JS/JSON, keep-alive, preload do CSS, JS com
@@ -188,8 +216,9 @@ Etapa 1 + evoluções de 2026-12-21: cadastro (telefone + CPF obrigatório
 validado, logo/foto opcionais) e login por telefone, publicação de diária,
 prioritários, liberação em duas fases, EU VOU, confirmação manual,
 desistência, notificações internas com sino, **avaliações dos dois lados**,
-**PWA instalável**, **Web Push**, carregamento otimizado e admin
-(bloqueio, categorias e moderação de avaliações).
+**PWA instalável**, **Web Push**, carregamento otimizado e **dashboard
+dinâmica do admin geral** (KPIs reais, online agora, funil, gráfico,
+rankings, saúde do sistema + bloqueio, categorias e moderação).
 
 Fora por enquanto (etapas 2–3 do plano): confirmação automática,
 recorrências, agenda, lista de espera, presença/QR, financeiro,
