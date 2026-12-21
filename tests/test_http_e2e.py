@@ -41,6 +41,15 @@ class Cliente:
         conn.close()
         return resp.status, resp.getheader("Location") or "", texto
 
+    def pedir_cabecalhos(self, metodo, caminho):
+        conn = http.client.HTTPConnection("127.0.0.1", self.porta, timeout=10)
+        conn.request(metodo, caminho, None, {"Cookie": self.cookie})
+        resp = conn.getresponse()
+        corpo = resp.read()
+        cabecalhos = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, cabecalhos, corpo
+
     def csrf(self, caminho):
         _, _, html = self.pedir("GET", caminho)
         m = re.search(r'name="csrf" value="([^"]+)"', html)
@@ -198,6 +207,55 @@ class TestFluxoHTTP(unittest.TestCase):
         self.assertEqual(status, 303)
         status, destino, _ = bruno.pedir("GET", "/diarias")
         self.assertEqual((status, destino), (303, "/login"))
+
+    def test_head_como_get_sem_corpo(self):
+        # UptimeRobot checa com HEAD: mesmo status/cabeçalhos do GET,
+        # nenhum byte de corpo (antes: 501 Not Implemented = "Down").
+        visitante = Cliente(self.porta)
+        status_get, cab_get, corpo_get = visitante.pedir_cabecalhos(
+            "GET", "/api/health")
+        status, cab, corpo = visitante.pedir_cabecalhos("HEAD", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(corpo, b"")
+        self.assertEqual(cab["content-type"], "application/json")
+        self.assertEqual(int(cab["content-length"]), len(corpo_get))
+        self.assertGreater(len(corpo_get), 0)
+        self.assertEqual(status_get, 200)
+
+        status, cab, corpo = visitante.pedir_cabecalhos(
+            "HEAD", "/rota-que-nao-existe")
+        self.assertEqual(status, 404)
+        self.assertEqual(corpo, b"")
+
+        status, cab, corpo = visitante.pedir_cabecalhos("HEAD", "/")
+        self.assertEqual(status, 200)
+        self.assertEqual(corpo, b"")
+        self.assertGreater(int(cab["content-length"]), 0)
+
+        # rota protegida sem login: mesmo redirect do GET, sem corpo
+        status, cab, corpo = visitante.pedir_cabecalhos("HEAD", "/empresa")
+        self.assertEqual(status, 303)
+        self.assertEqual(cab["location"], "/login")
+        self.assertEqual(corpo, b"")
+
+        # HEAD não tem efeito colateral: não encerra sessão nem marca
+        # notificações como lidas
+        carla = Cliente(self.porta)
+        status, destino, _ = carla.pedir("POST", "/cadastro", {
+            "tipo": "freelancer", "nome": "Carla Dias",
+            "telefone": "31988880003", "cpf": "935.411.347-80",
+            "cidade": "Contagem", "senha": "senha123", "consentimento": "1"})
+        self.assertEqual((status, destino), (303, "/freelancer"))
+        carla_id = self.app.db.query(
+            "SELECT id FROM usuarios WHERE telefone = '31988880003'")[0]["id"]
+        dom.notificar(self.app.db, carla_id, "teste", "Aviso de teste")
+        status, _, corpo = carla.pedir_cabecalhos("HEAD", "/notificacoes")
+        self.assertEqual((status, corpo), (200, b""))
+        self.assertEqual(dom.nao_lidas(self.app.db, carla_id), 1)
+        status, _, corpo = carla.pedir_cabecalhos("HEAD", "/sair")
+        self.assertEqual((status, corpo), (303, b""))
+        status, _, _ = carla.pedir("GET", "/perfil")
+        self.assertEqual(status, 200)  # sessão continua viva
 
 
 if __name__ == "__main__":
