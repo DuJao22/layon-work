@@ -7,8 +7,7 @@ todos, automaticamente no horário definido. O freelancer clica **EU VOU**
 
 Especificação e plano: [ANALISE-E-PLANO.md](ANALISE-E-PLANO.md).
 Referências visuais 21st.dev: [21st/COMPONENTES-ESCOLHIDOS.md](21st/COMPONENTES-ESCOLHIDOS.md)
-(padrões reescritos em código próprio; visual final será refinado a partir
-do protótipo do Google AI Studio).
+(padrões reescritos em código próprio).
 
 ## Arquitetura
 
