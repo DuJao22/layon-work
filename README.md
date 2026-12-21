@@ -28,6 +28,7 @@ app/
 tests/
   test_rules.py           regras críticas (fases, lotação, isolamento…)
   test_http_e2e.py        fluxo completo via HTTP real
+  test_db_seguranca.py    config do Turso nunca vaza segredo em erro/log
 render.yaml               serviço web no Render + variáveis de ambiente
 ```
 
@@ -89,8 +90,12 @@ python3 -m unittest discover -s tests -v
 4. Em **Environment**, o admin geral cola as 4 variáveis (valores só lá,
    nunca no código, repo ou chat):
    - `ADMIN_USUARIO` e `ADMIN_SENHA` — login do painel `/admin/login`
-   - `TURSO_URL` — URL do banco (libsql://… ou https://…)
-   - `TURSO_TOKEN` — token do banco
+   - `TURSO_URL` — **endereço** do banco, começa com `libsql://`
+     (ex.: `libsql://layon-work-....turso.io`)
+   - `TURSO_TOKEN` — **token** do banco (texto longo gerado no Turso)
+   - ⚠️ Não trocar os dois: URL é o endereço `libsql://...`, token é o
+     texto longo. Se trocar ou preencher só um, o sistema não sobe e o log
+     mostra erro genérico de configuração (sem imprimir nenhum valor).
 5. **Save, rebuild, and deploy** e conferir
    `https://<servico>.onrender.com/api/health` →
    `{"ok": true, "banco": "turso", "configurado": true}`.
